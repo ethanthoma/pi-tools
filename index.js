@@ -142,7 +142,9 @@ function tool_result(data, numbered = true) {
 	let text = "";
 	switch (data.kind) {
 		case "error":
-			text = `${data.error}: ${data.message}`;
+			text = data.current_revision
+				? `${data.error}: ${data.message} (current_revision: ${data.current_revision})`
+				: `${data.error}: ${data.message}`;
 			break;
 		case "read": {
 			const body =
@@ -334,7 +336,9 @@ export default function register(pi) {
 			"In edit replacement content, include newlines exactly as desired. Empty replacement content deletes the range. Use create only for missing files.",
 		],
 		parameters: Type.Object({
-			operation: Type.Union([Type.Literal("edit"), Type.Literal("create")]),
+			operation: Type.Optional(
+				Type.Union([Type.Literal("edit"), Type.Literal("create")]),
+			),
 			path: Type.String(),
 			revision: Type.Optional(Type.String()),
 			changes: Type.Optional(
@@ -362,7 +366,12 @@ export default function register(pi) {
 			const path = absolute_path(context.cwd, params.path);
 			return withFileMutationQueue(path, async () => {
 				signal?.throwIfAborted();
-				return tool_result(await request({ ...params, path }, signal));
+				const operation =
+					params.operation ??
+					(params.content !== undefined && !params.changes ? "create" : "edit");
+				return tool_result(
+					await request({ ...params, operation, path }, signal),
+				);
 			});
 		},
 	});
