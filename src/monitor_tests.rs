@@ -342,19 +342,23 @@ fn recovery_uses_locks_and_committed_events_instead_of_signalling_saved_pids() -
         .open(directory.path().join("events.jsonl"))?
         .write_all(b"{\"sequence\":")?;
     drop(journal);
-    let mut recovered = store::inspect(directory.path())?;
-    // Parallel tests can briefly inherit CLOEXEC descriptors between fork and exec.
-    for _ in 0..100 {
-        if recovered.get("completion").is_some() {
-            break;
+    let inspect_recovered = |path: &std::path::Path| -> io::Result<serde_json::Value> {
+        let mut value = store::inspect(path)?;
+        // Parallel tests can briefly inherit CLOEXEC descriptors between fork and exec.
+        for _ in 0..200 {
+            if value.get("completion").is_some() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+            value = store::inspect(path)?;
         }
-        thread::sleep(Duration::from_millis(2));
-        recovered = store::inspect(directory.path())?;
-    }
+        Ok(value)
+    };
+    let recovered = inspect_recovered(directory.path())?;
     assert_eq!(recovered["completion"]["state"], "interrupted");
     fs::remove_file(directory.path().join("completion.json"))?;
     assert_eq!(
-        store::inspect(directory.path())?["completion"]["state"],
+        inspect_recovered(directory.path())?["completion"]["state"],
         "interrupted"
     );
     assert_eq!(store::Journal::open(directory.path())?.events.len(), 2);
