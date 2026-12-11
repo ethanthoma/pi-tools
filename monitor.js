@@ -1,3 +1,12 @@
+/**
+ * @typedef {{ id: string, kind: "ready" | "failure", pattern: string, mode?: "literal" | "regex", stream?: "either" | "stdout" | "stderr", reset?: string }} MonitorCondition
+ * @typedef {{ format_version?: number, id: string, owner: string, command_preview: string, created_ms: number, conditions: MonitorCondition[] }} MonitorMetadata
+ * @typedef {{ state: string, exit_code?: number | null, signal?: number | null, message?: string | null, elapsed_ms?: number, log_bytes: number, log_complete?: boolean }} MonitorCompletion
+ * @typedef {{ sequence: number, kind: string, condition_id?: string | null, active?: boolean | null, stream?: string | null, log_offset: number, preview: string, preview_lossy: boolean, preview_truncated: boolean, completion?: MonitorCompletion | null }} MonitorEvent
+ * @typedef {{ id: string, sequences: number[], call_id: string }} MonitorReceipt
+ * @typedef {{ metadata: MonitorMetadata, directory: string, events: MonitorEvent[], completion?: MonitorCompletion, foreground: boolean, consumed: Set<number>, changed: Promise<void>, change: () => void, retired: boolean, watcher?: import("node:fs").FSWatcher, refresh?: Promise<void>, fault?: string }} MonitorJob
+ */
+
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { watch } from "node:fs";
@@ -302,14 +311,18 @@ async function bounded_json(path) {
 		await file.close();
 	}
 }
-/** @param {any} job @param {number | undefined} offset @param {number} max_bytes */
+/** @param {MonitorJob} job @param {number | undefined} offset @param {number} max_bytes */
 async function log_window(job, offset, max_bytes) {
 	let file;
 	try {
 		file = await fs.open(join(job.directory, "output.log"), "r");
 	} catch (error) {
 		if (!missing(error)) throw error;
-		if (job.events.some((/** @type {any} */ event) => event.kind === "started"))
+		if (
+			job.events.some(
+				(/** @type {MonitorEvent} */ event) => event.kind === "started",
+			)
+		)
 			throw new Error("monitor_log_missing: retained log disappeared");
 		if ((offset ?? 0) !== 0) throw new Error("invalid_offset: log is empty");
 		return {
@@ -381,11 +394,11 @@ export default function register_monitor(pi) {
 		if (!reply.ok) throw new Error(reply.error ?? "Supervisor failed");
 		return reply.value;
 	}
-	/** @type {Map<string, any>} */
+	/** @type {Map<string, MonitorJob>} */
 	const jobs = new Map();
 	/** @type {Map<string, number>} */
 	const queued = new Map();
-	/** @type {any[]} */
+	/** @type {MonitorReceipt[]} */
 	let foreground_receipts = [];
 	/** @type {import('@earendil-works/pi-coding-agent').ExtensionContext | undefined} */
 	let context;
@@ -406,7 +419,7 @@ export default function register_monitor(pi) {
 	function report(error) {
 		console.error(`Monitor: ${error_message(error)}`);
 	}
-	/** @param {any} job @param {number} sequence */
+	/** @param {MonitorJob} job @param {number} sequence */
 	function acknowledge(job, sequence) {
 		if (job.retired) return;
 		job.consumed.add(sequence);
@@ -473,7 +486,7 @@ export default function register_monitor(pi) {
 							(job) =>
 								!job.foreground &&
 								job.events.some(
-									(/** @type {any} */ event) =>
+									(/** @type {MonitorEvent} */ event) =>
 										event.kind !== "started" &&
 										!job.consumed.has(event.sequence) &&
 										!queued.has(`${job.metadata.id}:${event.sequence}`),
@@ -484,20 +497,23 @@ export default function register_monitor(pi) {
 				});
 		}, 100);
 	}
-	/** @param {any} job */
+	/** @param {MonitorJob} job */
 	function states(job) {
-		return job.metadata.conditions.map((/** @type {any} */ condition) => {
-			const latest = job.events.findLast(
-				(/** @type {any} */ event) => event.condition_id === condition.id,
-			);
-			return {
-				id: condition.id,
-				kind: condition.kind,
-				active: latest?.active ?? false,
-			};
-		});
+		return job.metadata.conditions.map(
+			(/** @type {MonitorCondition} */ condition) => {
+				const latest = job.events.findLast(
+					(/** @type {MonitorEvent} */ event) =>
+						event.condition_id === condition.id,
+				);
+				return {
+					id: condition.id,
+					kind: condition.kind,
+					active: latest?.active ?? false,
+				};
+			},
+		);
 	}
-	/** @param {any} job */
+	/** @param {MonitorJob} job */
 	function summary(job) {
 		return {
 			id: job.metadata.id,
@@ -508,7 +524,7 @@ export default function register_monitor(pi) {
 				(job.fault
 					? "unavailable"
 					: job.events.some(
-								(/** @type {any} */ event) => event.kind === "started",
+								(/** @type {MonitorEvent} */ event) => event.kind === "started",
 							)
 						? "running"
 						: "starting"),
@@ -518,7 +534,7 @@ export default function register_monitor(pi) {
 			last_sequence: job.events.length,
 		};
 	}
-	/** @param {any} job */
+	/** @param {MonitorJob} job */
 	async function snapshot(job) {
 		const window = await log_window(job, undefined, 1024);
 		return {
@@ -590,7 +606,7 @@ export default function register_monitor(pi) {
 			throw error;
 		}
 	}
-	/** @param {any} job @param {boolean} [recover] */
+	/** @param {MonitorJob} job @param {boolean} [recover] */
 	async function refresh(job, recover = false) {
 		if (job.retired) return;
 		if (job.refresh) return job.refresh;
@@ -648,9 +664,13 @@ export default function register_monitor(pi) {
 			job.events = events;
 			if (recover) job.fault = undefined;
 			job.completion = events.findLast(
-				(/** @type {any} */ event) => event.kind === "completed",
+				(/** @type {MonitorEvent} */ event) => event.kind === "completed",
 			)?.completion;
-			if (events.some((/** @type {any} */ event) => event.kind !== "started"))
+			if (
+				events.some(
+					(/** @type {MonitorEvent} */ event) => event.kind !== "started",
+				)
+			)
 				job.change();
 			schedule_notifications();
 		})();
@@ -681,13 +701,13 @@ export default function register_monitor(pi) {
 			job.refresh = undefined;
 		}
 	}
-	/** @param {any} metadata @param {string} directory @param {boolean} [foreground] */
+	/** @param {MonitorMetadata} metadata @param {string} directory @param {boolean} [foreground] */
 	function attach(metadata, directory, foreground = false) {
 		let change = () => {};
 		const changed = new Promise((accept) => {
 			change = () => accept(undefined);
 		});
-		/** @type {any} */
+		/** @type {MonitorJob} */
 		const job = {
 			metadata,
 			directory,
@@ -800,7 +820,7 @@ export default function register_monitor(pi) {
 		}
 		await initialization;
 	}
-	/** @param {any} job */
+	/** @param {MonitorJob} job */
 	async function cancel(job) {
 		if (job.completion) return;
 		try {
@@ -826,7 +846,7 @@ export default function register_monitor(pi) {
 				"monitor_cancel_pending: cancellation was recorded but the supervisor has not acknowledged it",
 			);
 	}
-	/** @param {any} job */
+	/** @param {MonitorJob} job */
 	function retire(job) {
 		job.retired = true;
 		foreground_receipts = foreground_receipts.filter(
@@ -913,7 +933,7 @@ export default function register_monitor(pi) {
 				await refresh(job);
 				const events = job.events
 					.filter(
-						(/** @type {any} */ event) =>
+						(/** @type {MonitorEvent} */ event) =>
 							event.kind !== "started" && !job.consumed.has(event.sequence),
 					)
 					.slice(0, 8);
@@ -921,7 +941,9 @@ export default function register_monitor(pi) {
 				if (events.length) {
 					const receipt = {
 						id: job.metadata.id,
-						sequences: events.map((/** @type {any} */ event) => event.sequence),
+						sequences: events.map(
+							(/** @type {MonitorEvent} */ event) => event.sequence,
+						),
 						call_id,
 					};
 					pi.appendEntry("pi-monitor-receipt", receipt);
@@ -983,11 +1005,11 @@ export default function register_monitor(pi) {
 				error: "unknown_monitor",
 				message: "This session does not own a retained job with that id",
 			};
-		/** @param {any} target */
+		/** @param {MonitorJob} target */
 		const consume_completion = (target) => {
 			if (!target.completion) return;
 			const completed = target.events.find(
-				(/** @type {any} */ event) =>
+				(/** @type {MonitorEvent} */ event) =>
 					event.kind === "completed" && !target.consumed.has(event.sequence),
 			);
 			if (!completed) return;
@@ -1023,7 +1045,7 @@ export default function register_monitor(pi) {
 			case "events": {
 				const events = job.events
 					.filter(
-						(/** @type {any} */ event) =>
+						(/** @type {MonitorEvent} */ event) =>
 							event.sequence > (request.after_sequence ?? 0),
 					)
 					.slice(0, request.limit ?? 8);
@@ -1145,7 +1167,7 @@ export default function register_monitor(pi) {
 			report(error);
 		}
 	});
-	pi.on("message_end", (/** @type {any} */ event) => {
+	pi.on("message_end", (event) => {
 		if (event.message.role === "toolResult") {
 			const message = event.message;
 			foreground_receipts = foreground_receipts.filter((receipt) => {
@@ -1183,6 +1205,9 @@ export default function register_monitor(pi) {
 			const job = jobs.get(record.id);
 			if (job) acknowledge(job, record.sequence);
 		}
+		schedule_notifications();
+	});
+	pi.on("agent_end", () => {
 		schedule_notifications();
 	});
 	pi.on("session_shutdown", async () => {
