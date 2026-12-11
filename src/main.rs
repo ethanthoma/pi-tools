@@ -565,27 +565,43 @@ fn edit_file(path: &Path, expected_revision: &str, changes: &[Change]) -> Result
         Some(original.metadata.gid()),
     )
     .map_err(operational)?;
-    for name in temporary.as_file().list_xattr().map_err(operational)? {
-        temporary
-            .as_file()
-            .remove_xattr(&name)
-            .map_err(operational)?;
+    match temporary.as_file().list_xattr() {
+        Ok(names) => {
+            for name in names {
+                temporary
+                    .as_file()
+                    .remove_xattr(&name)
+                    .map_err(operational)?;
+            }
+        }
+        Err(error)
+            if error.kind() == io::ErrorKind::Unsupported
+                || error.raw_os_error() == Some(libc::EOPNOTSUPP) => {}
+        Err(error) => return Err(operational(error)),
     }
-    for name in original.file.list_xattr().map_err(operational)? {
-        let value = original
-            .file
-            .get_xattr(&name)
-            .map_err(operational)?
-            .ok_or_else(|| {
-                Failure::new(
-                    "file_changed",
-                    "An extended attribute changed during the edit",
-                )
-            })?;
-        temporary
-            .as_file()
-            .set_xattr(&name, &value)
-            .map_err(operational)?;
+    match original.file.list_xattr() {
+        Ok(names) => {
+            for name in names {
+                let value = original
+                    .file
+                    .get_xattr(&name)
+                    .map_err(operational)?
+                    .ok_or_else(|| {
+                        Failure::new(
+                            "file_changed",
+                            "An extended attribute changed during the edit",
+                        )
+                    })?;
+                temporary
+                    .as_file()
+                    .set_xattr(&name, &value)
+                    .map_err(operational)?;
+            }
+        }
+        Err(error)
+            if error.kind() == io::ErrorKind::Unsupported
+                || error.raw_os_error() == Some(libc::EOPNOTSUPP) => {}
+        Err(error) => return Err(operational(error)),
     }
     temporary
         .as_file()
