@@ -522,7 +522,11 @@ export default function register_monitor(pi) {
 		};
 	}
 	async function flush_notifications() {
-		if (lifecycle !== "open") return;
+		if (
+			lifecycle !== "open" ||
+			(queued.size > 0 && context && !context.isIdle())
+		)
+			return;
 		const events = [];
 		const keys = [];
 		for (const job of jobs.values()) {
@@ -970,20 +974,43 @@ export default function register_monitor(pi) {
 				error: "unknown_monitor",
 				message: "This session does not own a retained job with that id",
 			};
+		/** @param {any} target */
+		const consume_completion = (target) => {
+			if (!target.completion) return;
+			const completed = target.events.find(
+				(/** @type {any} */ event) =>
+					event.kind === "completed" && !target.consumed.has(event.sequence),
+			);
+			if (!completed) return;
+			const receipt = {
+				id: target.metadata.id,
+				sequences: [completed.sequence],
+				call_id,
+			};
+			pi.appendEntry("pi-monitor-receipt", receipt);
+			foreground_receipts.push(receipt);
+			acknowledge(target, completed.sequence);
+		};
 		switch (request.operation) {
-			case "status":
-				return snapshot(job);
-			case "read":
+			case "status": {
+				const result = await snapshot(job);
+				consume_completion(job);
+				return result;
+			}
+			case "read": {
+				const window = await log_window(
+					job,
+					request.offset ?? 0,
+					request.max_bytes ?? 4096,
+				);
+				if (window.eof) consume_completion(job);
 				return {
 					kind: "log",
 					id: job.metadata.id,
-					...(await log_window(
-						job,
-						request.offset ?? 0,
-						request.max_bytes ?? 4096,
-					)),
+					...window,
 					running: !job.completion,
 				};
+			}
 			case "events": {
 				const events = job.events
 					.filter(
@@ -1053,16 +1080,20 @@ export default function register_monitor(pi) {
 			object_options,
 		),
 		async execute(call_id, parameters, signal, _on_update, ctx) {
-			if (!Value.Check(request_schema, parameters))
+			if (!Value.Check(request_schema, parameters)) {
+				const first = Value.Errors(request_schema, parameters)[0];
+				const detail = first
+					? `${first.instancePath || "request"}: ${first.message}`
+					: "Use only the fields and bounds accepted by the selected monitor operation";
 				return response(
 					{
 						kind: "error",
 						error: "invalid_request",
-						message:
-							"Use only the fields and bounds accepted by the selected monitor operation",
+						message: detail,
 					},
 					true,
 				);
+			}
 			const operation = execute(parameters, ctx, signal, call_id);
 			inflight.add(operation);
 			let result;
@@ -1142,6 +1173,7 @@ export default function register_monitor(pi) {
 			const job = jobs.get(record.id);
 			if (job) acknowledge(job, record.sequence);
 		}
+		schedule_notifications();
 	});
 	pi.on("session_shutdown", async () => {
 		lifecycle = "closing";
