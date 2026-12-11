@@ -12,11 +12,100 @@ const chromium =
 	process.env.PI_BROWSER_CHROMIUM ??
 	(nix_chromium.startsWith("/") ? nix_chromium : "chromium");
 const worker = new Worker(binary, { args: [] });
+const output_schema = Type.Union([
+	Type.Object({
+		kind: Type.Literal("navigated"),
+		url: Type.String(),
+		title: Type.String(),
+		dialogs: Type.Array(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("snapshot"),
+		url: Type.String(),
+		title: Type.String(),
+		ref_count: Type.Integer(),
+		text: Type.String(),
+		truncated: Type.Boolean(),
+	}),
+	Type.Object({
+		kind: Type.Union([
+			Type.Literal("clicked"),
+			Type.Literal("back"),
+			Type.Literal("forward"),
+			Type.Literal("reloaded"),
+		]),
+		url: Type.String(),
+		title: Type.String(),
+		x: Type.Optional(Type.Number()),
+		y: Type.Optional(Type.Number()),
+	}),
+	Type.Object({
+		kind: Type.Literal("hovered"),
+		x: Type.Number(),
+		y: Type.Number(),
+	}),
+	Type.Object({
+		kind: Type.Literal("typed"),
+		length: Type.Integer(),
+		submitted: Type.Boolean(),
+	}),
+	Type.Object({ kind: Type.Literal("key_pressed"), key: Type.String() }),
+	Type.Object({
+		kind: Type.Literal("scrolled"),
+		delta_x: Type.Number(),
+		delta_y: Type.Number(),
+	}),
+	Type.Object({
+		kind: Type.Literal("waited"),
+		ms: Type.Optional(Type.Integer()),
+		selector: Type.Optional(Type.String()),
+		text: Type.Optional(Type.String()),
+	}),
+	Type.Object({ kind: Type.Literal("evaluated"), value: Type.Unknown() }),
+	Type.Object({
+		kind: Type.Literal("screenshot"),
+		mimeType: Type.String(),
+		data: Type.String(),
+	}),
+	Type.Object({
+		kind: Type.Union([Type.Literal("console"), Type.Literal("network")]),
+		entries: Type.Array(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("dialog_handled"),
+		accept: Type.Boolean(),
+	}),
+	Type.Object({ kind: Type.Literal("tabs"), tabs: Type.Array(Type.Unknown()) }),
+	Type.Object({
+		kind: Type.Literal("switched_tab"),
+		target_id: Type.String(),
+		url: Type.String(),
+		title: Type.String(),
+	}),
+	Type.Object({ kind: Type.Literal("closed_tab"), target_id: Type.String() }),
+	Type.Object({
+		kind: Type.Literal("frames"),
+		frames: Type.Array(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("viewport"),
+		width: Type.Integer(),
+		height: Type.Integer(),
+		mobile: Type.Boolean(),
+	}),
+	Type.Object({ kind: Type.Literal("closed") }),
+	Type.Object({
+		kind: Type.Literal("error"),
+		error: Type.String(),
+		message: Type.String(),
+	}),
+]);
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function register_browser(pi) {
 	pi.registerTool({
 		name: "browser",
+		outputSchema: output_schema,
 		label: "Browser",
 		description:
 			"Control headless Chromium over Chrome DevTools Protocol (CDP) with accessibility-tree refs (e1, e2...), trusted input events, console/network capture, smart waits, tabs, iframes, JS dialogs, and screenshots. Call navigate first, snapshot to inspect interactive refs, and close when done.",
