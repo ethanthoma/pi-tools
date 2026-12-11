@@ -1,8 +1,16 @@
 import { Type } from "typebox";
 import { Worker } from "./worker.js";
 
-const binary = process.env.PI_BROWSER_BIN ?? "@piFiles@/bin/pi-browser";
-const chromium = process.env.PI_BROWSER_CHROMIUM ?? "@chromium@";
+const nix_bin = "@piFiles@/bin/pi-browser";
+const binary =
+	process.env.PI_BROWSER_BIN ??
+	(nix_bin.startsWith("/")
+		? nix_bin
+		: new URL("target/release/pi-browser", import.meta.url).pathname);
+const nix_chromium = "@chromium@";
+const chromium =
+	process.env.PI_BROWSER_CHROMIUM ??
+	(nix_chromium.startsWith("/") ? nix_chromium : "chromium");
 const worker = new Worker(binary, { args: [] });
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */

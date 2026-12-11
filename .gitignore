@@ -21,3 +21,4 @@
 !LICENSE-MIT
 !LICENSE-APACHE
 !.github/workflows/*.yml
+!package.json

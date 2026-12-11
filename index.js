@@ -8,7 +8,12 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Worker } from "./worker.js";
 
-const binary = process.env.PI_FILES_BIN ?? "@piFiles@/bin/pi-files";
+const nix_bin = "@piFiles@/bin/pi-files";
+const binary =
+	process.env.PI_FILES_BIN ??
+	(nix_bin.startsWith("/")
+		? nix_bin
+		: new URL("target/release/pi-files", import.meta.url).pathname);
 const worker = new Worker(binary);
 const line = Type.Integer({ minimum: 1 });
 const failure_schema = Type.Object({

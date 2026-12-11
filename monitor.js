@@ -9,8 +9,16 @@ import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { Worker } from "./worker.js";
 
-const binary = process.env.PI_MONITOR_BIN ?? "@piFiles@/bin/pi-monitor";
-const shell = process.env.PI_MONITOR_SHELL ?? "@shell@";
+const nix_bin = "@piFiles@/bin/pi-monitor";
+const binary =
+	process.env.PI_MONITOR_BIN ??
+	(nix_bin.startsWith("/")
+		? nix_bin
+		: new URL("target/release/pi-monitor", import.meta.url).pathname);
+const nix_shell = "@shell@";
+const shell =
+	process.env.PI_MONITOR_SHELL ??
+	(nix_shell.startsWith("/") ? nix_shell : "/bin/sh");
 const state_root = resolve(
 	process.env.PI_MONITOR_STATE_DIR ??
 		join(

@@ -1,0 +1,50 @@
+{
+	"name": "@ethanthoma/pi-tools",
+	"version": "0.1.0",
+	"license": "(MIT OR Apache-2.0)",
+	"type": "module",
+	"files": [
+		"index.js",
+		"monitor.js",
+		"browser.js",
+		"worker.js",
+		"Cargo.toml",
+		"Cargo.lock",
+		"src",
+		"LICENSE-MIT",
+		"LICENSE-APACHE"
+	],
+	"engines": {
+		"node": ">=20.11"
+	},
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/ethanthoma/pi-tools.git"
+	},
+	"homepage": "https://github.com/ethanthoma/pi-tools#readme",
+	"bugs": "https://github.com/ethanthoma/pi-tools/issues",
+	"publishConfig": {
+		"access": "public"
+	},
+	"scripts": {
+		"build": "cargo build --release --locked",
+		"postinstall": "cargo build --release --locked",
+		"check": "node --check index.js && node --check monitor.js && node --check browser.js && node --check worker.js"
+	},
+	"description": "Fast native Rust file, discovery, monitor, and CDP browser tools for the Pi coding agent.",
+	"keywords": [
+		"pi-package",
+		"pi-extension",
+		"rust",
+		"cdp",
+		"browser",
+		"monitor"
+	],
+	"pi": {
+		"extensions": [
+			"./index.js",
+			"./monitor.js",
+			"./browser.js"
+		]
+	}
+}

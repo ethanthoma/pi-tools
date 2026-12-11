@@ -1,9 +1,9 @@
 # pi-tools
 
-[![ci](https://img.shields.io/github/actions/workflow/status/ethanthoma/pi-tools/ci.yml?branch=main&style=flat-square&labelColor=0f111a&color=00ae6b)](https://github.com/ethanthoma/pi-tools/actions/workflows/ci.yml)
+[![npm version](https://img.shields.io/npm/v/%40ethanthoma%2Fpi-tools?style=flat-square&labelColor=0f111a&color=277dff)](https://www.npmjs.com/package/@ethanthoma/pi-tools)
+[![npm downloads](https://img.shields.io/npm/dm/%40ethanthoma%2Fpi-tools?style=flat-square&labelColor=0f111a&color=00ae6b)](https://www.npmjs.com/package/@ethanthoma/pi-tools)
+[![ci](https://img.shields.io/github/actions/workflow/status/ethanthoma/pi-tools/ci.yml?branch=main&style=flat-square&labelColor=0f111a&color=00a1b4)](https://github.com/ethanthoma/pi-tools/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-875afb?style=flat-square&labelColor=0f111a)](./LICENSE-MIT)
-[![nix flake](https://img.shields.io/badge/nix-flake-277dff?style=flat-square&labelColor=0f111a)](./flake.nix)
-
 Fast, native Rust tools and thin JSDoc-typed JavaScript extensions for the Pi
 coding agent, backed by persistent NDJSON workers (`worker.js`):
 
