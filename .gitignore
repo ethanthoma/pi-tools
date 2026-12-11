@@ -18,3 +18,5 @@
 !rules/*.yml
 !rule-tests/*.yml
 /target/
+!LICENSE-MIT
+!LICENSE-APACHE
