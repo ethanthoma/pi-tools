@@ -1,17 +1,43 @@
-# Revision-aware Pi file tools
+# pi-tools
 
-This extension replaces Pi's text `read`, `edit`, and `find` tools and adds
-`search`. A separate `monitor` extension runs commands with readiness, failure,
-and completion wakeups. Rust handles file operations, condition matching,
-durable monitor records, and command supervision. The TypeScript adapters
-register schemas, serialize file mutations with Pi's queue, deliver events to
-the owning session, and keep structured data separate from model-facing display.
-Pi's built-in image reader remains available through `read`.
+[![ci](https://img.shields.io/github/actions/workflow/status/ethanthoma/pi-tools/ci.yml?branch=main&style=flat-square&labelColor=0f111a&color=00ae6b)](https://github.com/ethanthoma/pi-tools/actions/workflows/ci.yml)
+[![license](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-875afb?style=flat-square&labelColor=0f111a)](./LICENSE-MIT)
+[![nix flake](https://img.shields.io/badge/nix-flake-277dff?style=flat-square&labelColor=0f111a)](./flake.nix)
+
+Fast, native Rust tools and thin JSDoc-typed JavaScript extensions for the Pi
+coding agent, backed by persistent NDJSON workers (`worker.js`):
+
+- **`pi-files` (`index.js`):** Exact-revision `read` and `edit`,
+  `inotify`-cached fuzzy/glob `find`, and SIMD-prefiltered parallel `search`
+  with a bounded reorder frontier. Pi's built-in image reader remains available
+  through `read`.
+- **`pi-monitor` (`monitor.js`):** Durable, event-driven command supervision
+  with literal/regex readiness and failure conditions, coalesced follow-up
+  wakeups, and reload/crash recovery.
+- **`pi-browser` (`browser.js`):** Lightweight headless Chromium over Chrome
+  DevTools Protocol (CDP) with accessibility-tree refs (`e1`, `e2`...), trusted
+  input events, 1/f pink-noise + minimum-jerk kinematics, console/network
+  capture, smart waits, tabs, iframes, adblock, and auto-dismissing dialogs.
 
 ## Use
 
-Home Manager installs the binary and extension for `pi`. After activation, use
-`/reload` in existing Pi sessions.
+Install via Nix flake (or Home Manager) and run `/reload` in existing Pi
+sessions.
+
+### Browser automation (CDP)
+
+```javascript
+await tools.browser({ operation: "navigate", url: "https://example.com" });
+const page = await tools.browser({ operation: "snapshot" });
+await tools.browser({ operation: "click", ref: "e1" });
+await tools.browser({ operation: "close" });
+```
+
+`browser` launches headless Chromium on demand (or attaches to an existing
+Chrome via `cdp_url`), blocks common ad/tracker domains by default
+(`block_ads: true`), auto-dismisses blocking JS dialogs
+(`auto_dismiss_dialogs: true`), and uses 1/f pink-noise + minimum-jerk input
+kinematics (`humanize: true`).
 
 ### Monitor commands
 
