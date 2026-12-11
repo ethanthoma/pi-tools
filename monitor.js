@@ -138,6 +138,7 @@ const request_schema = Type.Union([
 			operation: Type.Literal("read"),
 			id: id_schema,
 			offset: Type.Optional(Type.Integer({ minimum: 0 })),
+			tail: Type.Optional(Type.Boolean()),
 			max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 4096 })),
 		},
 		object_options,
@@ -1008,7 +1009,7 @@ export default function register_monitor(pi) {
 			case "read": {
 				const window = await log_window(
 					job,
-					request.offset ?? 0,
+					request.tail ? undefined : (request.offset ?? 0),
 					request.max_bytes ?? 4096,
 				);
 				if (window.eof) consume_completion(job);
@@ -1077,6 +1078,7 @@ export default function register_monitor(pi) {
 				),
 				conditions: Type.Optional(conditions_schema),
 				id: Type.Optional(id_schema),
+				tail: Type.Optional(Type.Boolean()),
 				offset: Type.Optional(Type.Integer({ minimum: 0 })),
 				max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 4096 })),
 				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 16 })),

@@ -74,7 +74,17 @@ export class Worker {
 			}
 			this.#pending.clear();
 		};
-		child.on("error", fail_all);
+		child.on("error", (/** @type {NodeJS.ErrnoException} */ error) => {
+			if (error.code === "ENOENT") {
+				fail_all(
+					new Error(
+						`Binary not found: ${this.#binary}. If installed via npm, run 'npm run build' (requires cargo) or set PI_FILES_BIN/PI_MONITOR_BIN/PI_BROWSER_BIN.`,
+					),
+				);
+				return;
+			}
+			fail_all(error);
+		});
 		child.stdin.on("error", fail_all);
 		child.stderr.on("data", (/** @type {Buffer} */ chunk) => {
 			this.#diagnostic = (this.#diagnostic + chunk.toString()).slice(-8192);

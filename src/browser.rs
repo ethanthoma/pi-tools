@@ -138,6 +138,18 @@ enum Request {
     CloseTab {
         target_id: String,
     },
+    Back,
+    Forward,
+    Reload {
+        #[serde(default)]
+        ignore_cache: bool,
+    },
+    Viewport {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        mobile: bool,
+    },
     Frames,
     Close,
 }
@@ -297,6 +309,14 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request) -> io::Result<Va
         Request::SwitchTab { target_id } => require_session(session)?.switch_tab(&target_id),
         Request::CloseTab { target_id } => require_session(session)?.close_tab(&target_id),
         Request::Frames => require_session(session)?.frames(),
+        Request::Back => require_session(session)?.history(-1),
+        Request::Forward => require_session(session)?.history(1),
+        Request::Reload { ignore_cache } => require_session(session)?.reload(ignore_cache),
+        Request::Viewport {
+            width,
+            height,
+            mobile,
+        } => require_session(session)?.viewport(width, height, mobile),
     }
 }
 
@@ -409,7 +429,15 @@ impl CdpSession {
                 .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|error| {
-                    io::Error::other(format!("Failed to launch {}: {error}", bin.display()))
+                    let hint = if error.kind() == io::ErrorKind::NotFound {
+                        " Install chromium on PATH, or set PI_BROWSER_CHROMIUM / cdp_url."
+                    } else {
+                        ""
+                    };
+                    io::Error::other(format!(
+                        "Failed to launch {}: {error}.{hint}",
+                        bin.display()
+                    ))
                 })?;
             let stderr = child
                 .stderr
@@ -1148,6 +1176,67 @@ impl CdpSession {
             "url": target.get("url").and_then(Value::as_str).unwrap_or(""),
             "title": target.get("title").and_then(Value::as_str).unwrap_or(""),
         }))
+    }
+
+    fn history(&mut self, delta: i32) -> io::Result<Value> {
+        let hist = self.call("Page.getNavigationHistory", json!({}))?;
+        let current = hist
+            .get("currentIndex")
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        let entries = hist
+            .get("entries")
+            .and_then(Value::as_array)
+            .ok_or_else(|| io::Error::other("Missing navigation history entries"))?;
+        let next_idx = current + i64::from(delta);
+        if next_idx < 0 || next_idx as usize >= entries.len() {
+            return Err(io::Error::other(
+                "No navigation history entry in that direction",
+            ));
+        }
+        let entry_id = entries[next_idx as usize]
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| io::Error::other("Missing history entry id"))?;
+        self.refs.clear();
+        let _ = self.call(
+            "Page.navigateToHistoryEntry",
+            json!({ "entryId": entry_id }),
+        )?;
+        std::thread::sleep(Duration::from_millis(200));
+        let info = self.eval_value("({ url: location.href, title: document.title })")?;
+        Ok(json!({
+            "kind": if delta < 0 { "back" } else { "forward" },
+            "url": info.get("url").and_then(Value::as_str).unwrap_or(""),
+            "title": info.get("title").and_then(Value::as_str).unwrap_or(""),
+        }))
+    }
+
+    fn reload(&mut self, ignore_cache: bool) -> io::Result<Value> {
+        self.refs.clear();
+        let _ = self.call("Page.reload", json!({ "ignoreCache": ignore_cache }))?;
+        std::thread::sleep(Duration::from_millis(200));
+        let info = self.eval_value("({ url: location.href, title: document.title })")?;
+        Ok(json!({
+            "kind": "reloaded",
+            "url": info.get("url").and_then(Value::as_str).unwrap_or(""),
+            "title": info.get("title").and_then(Value::as_str).unwrap_or(""),
+        }))
+    }
+
+    fn viewport(&mut self, width: u32, height: u32, mobile: bool) -> io::Result<Value> {
+        let w = width.clamp(320, 3840);
+        let h = height.clamp(240, 2160);
+        let _ = self.call(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": w,
+                "height": h,
+                "deviceScaleFactor": if mobile { 2 } else { 1 },
+                "mobile": mobile,
+            }),
+        )?;
+        Ok(json!({ "kind": "viewport", "width": w, "height": h, "mobile": mobile }))
     }
 
     fn close_tab(&mut self, target_id: &str) -> io::Result<Value> {
