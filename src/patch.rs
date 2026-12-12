@@ -33,6 +33,7 @@ enum FileOp {
 }
 
 struct Hunk {
+    anchor: Option<String>,
     old_lines: Vec<String>,
     new_lines: Vec<String>,
 }
@@ -103,7 +104,13 @@ fn parse_patch(root: &Path, input: &str) -> Result<Vec<FileOp>> {
             }
             let mut hunks = Vec::new();
             while i < lines.len() && !lines[i].starts_with("*** ") {
-                if lines[i].starts_with("@@") {
+                if let Some(header) = lines[i].strip_prefix("@@") {
+                    let anchor = header.trim().trim_end_matches("@@").trim();
+                    let anchor = if anchor.is_empty() {
+                        None
+                    } else {
+                        Some(anchor.to_owned())
+                    };
                     i += 1;
                     let mut old_lines = Vec::new();
                     let mut new_lines = Vec::new();
@@ -132,6 +139,7 @@ fn parse_patch(root: &Path, input: &str) -> Result<Vec<FileOp>> {
                     }
                     if !old_lines.is_empty() || !new_lines.is_empty() {
                         hunks.push(Hunk {
+                            anchor,
                             old_lines,
                             new_lines,
                         });
@@ -155,6 +163,29 @@ fn parse_patch(root: &Path, input: &str) -> Result<Vec<FileOp>> {
     Err(Failure::new("invalid_patch", "Missing '*** End Patch'"))
 }
 
+fn find_matches(
+    lines: &[String],
+    needle: &[String],
+    from: usize,
+    trim_trailing: bool,
+) -> Vec<usize> {
+    if needle.is_empty() || lines.len() < from + needle.len() {
+        return Vec::new();
+    }
+    (from..=lines.len() - needle.len())
+        .filter(|&start| {
+            if trim_trailing {
+                lines[start..start + needle.len()]
+                    .iter()
+                    .zip(needle.iter())
+                    .all(|(a, b)| a.trim_end() == b.trim_end())
+            } else {
+                lines[start..start + needle.len()] == needle[..]
+            }
+        })
+        .collect()
+}
+
 fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
     let trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
@@ -163,9 +194,25 @@ fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
             lines.extend(hunk.new_lines.iter().cloned());
             continue;
         }
-        let matches: Vec<usize> = (0..=lines.len().saturating_sub(hunk.old_lines.len()))
-            .filter(|&start| lines[start..start + hunk.old_lines.len()] == hunk.old_lines[..])
-            .collect();
+        let search_from = match &hunk.anchor {
+            Some(anchor) => lines
+                .iter()
+                .position(|l| l.contains(anchor.as_str()))
+                .map(|idx| idx + 1)
+                .unwrap_or(0),
+            None => 0,
+        };
+        // Exact match first; fall back to trailing-whitespace-tolerant match only if 0 exact hits.
+        let mut matches = find_matches(&lines, &hunk.old_lines, search_from, false);
+        if matches.is_empty() {
+            matches = find_matches(&lines, &hunk.old_lines, search_from, true);
+        }
+        if matches.is_empty() && search_from > 0 {
+            matches = find_matches(&lines, &hunk.old_lines, 0, false);
+            if matches.is_empty() {
+                matches = find_matches(&lines, &hunk.old_lines, 0, true);
+            }
+        }
         match matches.as_slice() {
             [] => {
                 return Err(Failure::new(
@@ -180,12 +227,19 @@ fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
                 );
             }
             _ => {
+                let line_list = matches
+                    .iter()
+                    .take(8)
+                    .map(|idx| (idx + 1).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 return Err(Failure::new(
                     "patch_ambiguous",
                     format!(
-                        "{}: hunk matched {} locations; add more context lines",
+                        "{}: hunk matched {} locations (lines {}); add a @@ anchor or more context",
                         path.display(),
-                        matches.len()
+                        matches.len(),
+                        line_list
                     ),
                 ));
             }

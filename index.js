@@ -336,18 +336,29 @@ export default function register(pi) {
 		name: "edit",
 		label: "Edit",
 		description:
-			"Edit one UTF-8 file by original 1-based line ranges against the exact revision returned by read or search. Provide replacement content only. Rejects stale revisions and overlapping changes before writing. Preserves untouched bytes and permission bits. Content is literal: include the desired line endings and final newline. Insert at total_lines+1 to append. Create never overwrites an existing file and requires an existing parent directory.",
+			"Edit files via either (1) a Codex-style multi-file patch (pass patch: '*** Begin Patch ... *** End Patch' with @@ anchors and unique context matching), (2) exact-revision 1-based line ranges (pass path, revision, changes), or (3) no-clobber file creation (pass path, content). Pre-validates before writing and returns updated revisions.",
 		promptSnippet:
-			"Apply revision-checked line edits or create a new text file",
+			"Apply multi-file Codex patches, revision-checked line edits, or create new text files",
 		promptGuidelines: [
-			"Use edit for existing text files instead of write or shell replacements. Read again after stale_revision. All changes address the original revision, not earlier changes in the call.",
-			"In edit replacement content, include newlines exactly as desired. Empty replacement content deletes the range. Use create only for missing files.",
+			"Use edit (with patch for multi-file/multi-hunk changes, or path+revision+changes for exact line ranges) instead of rewriting whole files with write.",
+			"In patches, include a @@ anchor header (e.g. @@ fn foo) when editing repetitive code to avoid patch_ambiguous.",
 		],
 		parameters: Type.Object({
-			operation: Type.Optional(
-				Type.Union([Type.Literal("edit"), Type.Literal("create")]),
+			patch: Type.Optional(
+				Type.String({
+					minLength: 1,
+					description:
+						"Codex-style multi-file patch enclosed in *** Begin Patch and *** End Patch",
+				}),
 			),
-			path: Type.String(),
+			operation: Type.Optional(
+				Type.Union([
+					Type.Literal("edit"),
+					Type.Literal("create"),
+					Type.Literal("apply_patch"),
+				]),
+			),
+			path: Type.Optional(Type.String()),
 			revision: Type.Optional(Type.String()),
 			changes: Type.Optional(
 				Type.Array(
@@ -369,38 +380,8 @@ export default function register(pi) {
 			),
 			content: Type.Optional(Type.String()),
 		}),
-		outputSchema: Type.Union([edited_schema, failure_schema]),
-		async execute(_id, params, signal, _on_update, context) {
-			const path = absolute_path(context.cwd, params.path);
-			return withFileMutationQueue(path, async () => {
-				signal?.throwIfAborted();
-				const operation =
-					params.operation ??
-					(params.content !== undefined && !params.changes ? "create" : "edit");
-				return tool_result(
-					await request({ ...params, operation, path }, signal),
-				);
-			});
-		},
-	});
-
-	pi.registerTool({
-		name: "apply_patch",
-		label: "Apply Patch",
-		description:
-			"Apply a Codex-style multi-file patch (*** Begin Patch ... *** Add/Update/Delete File ... *** End Patch). Pre-validates every hunk for a unique context match before writing any file. Returns updated file revisions.",
-		promptSnippet:
-			"Apply multi-file add/update/delete/move patches with unique context matching",
-		promptGuidelines: [
-			"Use apply_patch for multi-file or multi-hunk edits instead of rewriting whole files with write.",
-		],
-		parameters: Type.Object({
-			patch: Type.String({
-				minLength: 1,
-				description: "Patch text enclosed in *** Begin Patch and *** End Patch",
-			}),
-		}),
 		outputSchema: Type.Union([
+			edited_schema,
 			Type.Object({
 				kind: Type.Literal("patched"),
 				files: Type.Array(
@@ -414,12 +395,35 @@ export default function register(pi) {
 			failure_schema,
 		]),
 		async execute(_id, params, signal, _on_update, context) {
-			return tool_result(
-				await request(
-					{ operation: "apply_patch", root: context.cwd, patch: params.patch },
-					signal,
-				),
-			);
+			if (params.patch !== undefined || params.operation === "apply_patch") {
+				return tool_result(
+					await request(
+						{
+							operation: "apply_patch",
+							root: context.cwd,
+							patch: params.patch ?? "",
+						},
+						signal,
+					),
+				);
+			}
+			if (!params.path) {
+				return tool_result({
+					kind: "error",
+					error: "invalid_request",
+					message: "Provide either patch or path",
+				});
+			}
+			const path = absolute_path(context.cwd, params.path);
+			return withFileMutationQueue(path, async () => {
+				signal?.throwIfAborted();
+				const operation =
+					params.operation ??
+					(params.content !== undefined && !params.changes ? "create" : "edit");
+				return tool_result(
+					await request({ ...params, operation, path }, signal),
+				);
+			});
 		},
 	});
 }
