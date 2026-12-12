@@ -1085,6 +1085,12 @@ export default function register_monitor(pi) {
 		label: "Monitor",
 		description:
 			"Run one command invocation with literal/regex readiness and failure conditions, durable IDs/logs and event-driven follow-up wakeups. Ready/failure/reset transitions and completion wake this session without model polling. Default grace 1000ms, yield_ms:0 hands off immediately. Literal conditions match streaming output, regex conditions match complete lines (64 KiB max) or EOF. reset rearms a condition. Reloads, session switches and Pi restarts preserve running jobs until cancellation, timeout or quotas. Resume the original session to recover notifications. No PTY/stdin. status/read/events are recovery tools, not a waiting loop. forget removes a completed job, prune explicitly removes old completed artifacts across sessions.",
+		promptSnippet:
+			"Run long builds, tests, servers, or remote SSH/pueue jobs without blocking bash",
+		promptGuidelines: [
+			"Use monitor (with yield_ms: 0) instead of bash for long-running commands (>15s) such as nix build, cargo/go test suites, dev servers, ssh/pueue wait, or training runs. Keeps multi-megabyte logs out of context.",
+			"Use monitor read with tail: true to inspect the end of a failed job's output instead of paginating from byte 0.",
+		],
 		parameters: Type.Object(
 			{
 				operation: Type.Union(
