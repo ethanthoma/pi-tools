@@ -186,6 +186,73 @@ fn find_matches(
         .collect()
 }
 
+/// Myers bit-parallel Levenshtein distance with common prefix/suffix trimming.
+fn myers_levenshtein<'a>(mut a: &'a [u8], mut b: &'a [u8]) -> usize {
+    if a.len() > b.len() {
+        std::mem::swap(&mut a, &mut b);
+    }
+    let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    a = &a[prefix..];
+    b = &b[prefix..];
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    a = &a[..a.len() - suffix];
+    b = &b[..b.len() - suffix];
+    if a.is_empty() {
+        return b.len();
+    }
+    if a.len() <= 64 {
+        let mut peq = [0_u64; 256];
+        for (i, &byte) in a.iter().enumerate() {
+            peq[byte as usize] |= 1_u64 << i;
+        }
+        let mut pv = !0_u64;
+        let mut mv = 0_u64;
+        let mut score = a.len();
+        let high_bit = 1_u64 << (a.len() - 1);
+        for &byte in b {
+            let eq = peq[byte as usize];
+            let xv = eq | mv;
+            let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
+            let ph = mv | !(xh | pv);
+            let mh = pv & xh;
+            if ph & high_bit != 0 {
+                score += 1;
+            } else if mh & high_bit != 0 {
+                score -= 1;
+            }
+            let ph_shift = (ph << 1) | 1;
+            let mh_shift = mh << 1;
+            pv = mh_shift | !(xv | ph_shift);
+            mv = ph_shift & xv;
+        }
+        return score;
+    }
+    // Bounded fallback for patterns > 64 bytes: compare first 64 bytes.
+    myers_levenshtein(&a[..64], &b[..b.len().min(96)]) + b.len().saturating_sub(a.len())
+}
+
+fn closest_hunk_hint(lines: &[String], needle: &[String]) -> Option<(usize, usize)> {
+    let first = needle.iter().find(|l| !l.trim().is_empty())?;
+    let target = first.trim().as_bytes();
+    let mut best: Option<(usize, usize)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let candidate = line.trim().as_bytes();
+        if candidate.is_empty() {
+            continue;
+        }
+        let dist = myers_levenshtein(target, candidate);
+        if best.is_none_or(|(_, d)| dist < d) {
+            best = Some((idx + 1, dist));
+        }
+    }
+    best.filter(|(_, dist)| *dist <= (target.len() / 2).max(4))
+}
+
 fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
     let trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
@@ -215,9 +282,14 @@ fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
         }
         match matches.as_slice() {
             [] => {
+                let hint = closest_hunk_hint(&lines, &hunk.old_lines)
+                    .map(|(line_no, dist)| {
+                        format!(" (closest match near line {line_no}, edit distance {dist})")
+                    })
+                    .unwrap_or_default();
                 return Err(Failure::new(
                     "patch_not_found",
-                    format!("{}: hunk context did not match", path.display()),
+                    format!("{}: hunk context did not match{hint}", path.display()),
                 ));
             }
             [pos] => {
