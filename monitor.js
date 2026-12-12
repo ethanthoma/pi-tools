@@ -1008,19 +1008,21 @@ export default function register_monitor(pi) {
 		/** @param {MonitorJob} target */
 		const consume_completion = (target) => {
 			if (!target.completion) return;
-			const completed = target.events.find(
-				(/** @type {MonitorEvent} */ event) =>
-					event.kind === "completed" && !target.consumed.has(event.sequence),
-			);
-			if (!completed) return;
+			const sequences = target.events
+				.filter(
+					(/** @type {MonitorEvent} */ event) =>
+						event.kind !== "started" && !target.consumed.has(event.sequence),
+				)
+				.map((/** @type {MonitorEvent} */ event) => event.sequence);
+			if (!sequences.length) return;
 			const receipt = {
 				id: target.metadata.id,
-				sequences: [completed.sequence],
+				sequences,
 				call_id,
 			};
 			pi.appendEntry("pi-monitor-receipt", receipt);
 			foreground_receipts.push(receipt);
-			acknowledge(target, completed.sequence);
+			for (const sequence of sequences) acknowledge(target, sequence);
 		};
 		switch (request.operation) {
 			case "status": {
@@ -1120,9 +1122,12 @@ export default function register_monitor(pi) {
 		async execute(call_id, parameters, signal, _on_update, ctx) {
 			if (!Value.Check(request_schema, parameters)) {
 				const first = Value.Errors(request_schema, parameters)[0];
-				const detail = first
-					? `${first.instancePath || "request"}: ${first.message}`
-					: "Use only the fields and bounds accepted by the selected monitor operation";
+				const field = first?.instancePath?.replace(/^\//, "") || "request";
+				const detail = !first
+					? "Use only the fields and bounds accepted by the selected monitor operation"
+					: first.message === "schema is false"
+						? `Field '${field}' is not allowed for operation '${/** @type {any} */ (parameters)?.operation ?? "unknown"}'`
+						: `${field}: ${first.message}`;
 				return response(
 					{
 						kind: "error",

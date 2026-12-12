@@ -283,9 +283,26 @@ fn inventory(scope: &Scope, identity: &[u8]) -> Result<Inventory> {
                         "Traversal exceeds 100000 entries. Narrow root.",
                     ));
                 }
-                let entry =
-                    entry.map_err(|error| Failure::new("discovery_failed", error.to_string()))?;
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error)
+                        if index > 0
+                            && error.io_error().is_some_and(|io| {
+                                io.kind() == std::io::ErrorKind::PermissionDenied
+                            }) =>
+                    {
+                        continue;
+                    }
+                    Err(error) => return Err(Failure::new("discovery_failed", error.to_string())),
+                };
                 if let Some(error) = entry.error() {
+                    if index > 0
+                        && error
+                            .io_error()
+                            .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied)
+                    {
+                        continue;
+                    }
                     return Err(Failure::new("discovery_failed", error.to_string()));
                 }
                 if entry.file_type().is_some_and(|kind| kind.is_dir()) {
