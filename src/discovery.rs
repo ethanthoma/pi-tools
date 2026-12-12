@@ -570,6 +570,36 @@ fn search_cursor(fingerprint: &str, file: usize, line: usize, skipped: &Skipped)
     )
 }
 
+const CONTENT_CACHE_FILE_MAX: usize = 256 * 1024;
+const CONTENT_CACHE_TOTAL_MAX: usize = 64 * 1024 * 1024;
+
+type FileKey = (u64, u64, u64, i64, i64);
+
+struct ContentCache {
+    entries: HashMap<FileKey, std::sync::Arc<str>>,
+    total_bytes: usize,
+}
+
+fn content_cache() -> &'static std::sync::RwLock<ContentCache> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<ContentCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        std::sync::RwLock::new(ContentCache {
+            entries: HashMap::new(),
+            total_bytes: 0,
+        })
+    })
+}
+
+fn file_key(metadata: &Metadata) -> FileKey {
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+    )
+}
+
 fn binary_prefix(path: &Path) -> std::io::Result<bool> {
     let mut file = File::options()
         .read(true)
@@ -580,7 +610,7 @@ fn binary_prefix(path: &Path) -> std::io::Result<bool> {
     }
     let mut prefix = [0; 8192];
     let count = file.read(&mut prefix)?;
-    Ok(prefix[..count].contains(&0))
+    Ok(memchr::memchr(0, &prefix[..count]).is_some())
 }
 
 fn search_file_error(entry: &Entry, mut failure: Failure) -> Failure {
@@ -606,54 +636,94 @@ fn scan_file(
     literal_prefilter: Option<&AhoCorasick>,
     matcher: &regex::Regex,
 ) -> Result<ScanOutcome> {
-    if binary_prefix(&entry.path).map_err(|error| search_file_error(entry, operational(error)))? {
-        return Ok(ScanOutcome::Binary);
-    }
     if entry.metadata.len() > crate::FILE_BYTES_MAX {
+        if binary_prefix(&entry.path)
+            .map_err(|error| search_file_error(entry, operational(error)))?
+        {
+            return Ok(ScanOutcome::Binary);
+        }
         return Ok(ScanOutcome::Oversized);
     }
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&entry.path)
-        .map_err(|error| search_file_error(entry, operational(error)))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| search_file_error(entry, operational(error)))?;
-    if !metadata.is_file() {
-        return Err(search_file_error(
-            entry,
-            Failure::new("not_a_file", "Path is not a regular file"),
-        ));
-    }
-    if !same_file_state(&metadata, &entry.metadata) {
-        return Err(Failure::new(
-            "stale_inventory",
-            "A file changed while searching. Restart without cursor.",
-        ));
-    }
-    let mut bytes = Vec::with_capacity(metadata.len().min(crate::FILE_BYTES_MAX) as usize);
-    file.by_ref()
-        .take(crate::FILE_BYTES_MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| search_file_error(entry, operational(error)))?;
-    if bytes.len() as u64 > crate::FILE_BYTES_MAX {
-        return Ok(ScanOutcome::Oversized);
-    }
-    if memchr::memchr(0, &bytes).is_some() {
-        return Ok(ScanOutcome::Binary);
-    }
-    let Ok(content) = String::from_utf8(bytes) else {
-        return Ok(ScanOutcome::Binary);
+    let key = file_key(&entry.metadata);
+    let cached = content_cache()
+        .read()
+        .ok()
+        .and_then(|cache| cache.entries.get(&key).cloned());
+    let content: String = if let Some(cached) = cached {
+        // Re-verify metadata via stat (fast) to preserve stale_inventory detection.
+        let metadata = std::fs::symlink_metadata(&entry.path)
+            .map_err(|error| search_file_error(entry, operational(error)))?;
+        if !same_file_state(&metadata, &entry.metadata) {
+            return Err(Failure::new(
+                "stale_inventory",
+                "A file changed while searching. Restart without cursor.",
+            ));
+        }
+        let has_match = match literal_prefilter {
+            Some(prefilter) => prefilter.is_match(cached.as_bytes()),
+            None => matcher.is_match(&cached),
+        };
+        if !has_match {
+            return Ok(ScanOutcome::NoMatch);
+        }
+        cached.to_string()
+    } else {
+        let mut file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&entry.path)
+            .map_err(|error| search_file_error(entry, operational(error)))?;
+        let metadata = file
+            .metadata()
+            .map_err(|error| search_file_error(entry, operational(error)))?;
+        if !metadata.is_file() {
+            return Err(search_file_error(
+                entry,
+                Failure::new("not_a_file", "Path is not a regular file"),
+            ));
+        }
+        if !same_file_state(&metadata, &entry.metadata) {
+            return Err(Failure::new(
+                "stale_inventory",
+                "A file changed while searching. Restart without cursor.",
+            ));
+        }
+        let mut bytes = Vec::with_capacity(metadata.len().min(crate::FILE_BYTES_MAX) as usize);
+        file.by_ref()
+            .take(crate::FILE_BYTES_MAX + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| search_file_error(entry, operational(error)))?;
+        if bytes.len() as u64 > crate::FILE_BYTES_MAX {
+            return Ok(ScanOutcome::Oversized);
+        }
+        if memchr::memchr(0, &bytes).is_some() {
+            return Ok(ScanOutcome::Binary);
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            return Ok(ScanOutcome::Binary);
+        };
+        if text.len() <= CONTENT_CACHE_FILE_MAX
+            && let Ok(mut cache) = content_cache().write()
+        {
+            if cache.total_bytes + text.len() > CONTENT_CACHE_TOTAL_MAX {
+                cache.entries.clear();
+                cache.total_bytes = 0;
+            }
+            cache.total_bytes += text.len();
+            cache
+                .entries
+                .insert(key, std::sync::Arc::<str>::from(text.as_str()));
+        }
+        // SIMD whole-file prefilter: skip SHA-256 hashing and line splitting on non-matching files.
+        let has_match = match literal_prefilter {
+            Some(prefilter) => prefilter.is_match(text.as_bytes()),
+            None => matcher.is_match(&text),
+        };
+        if !has_match {
+            return Ok(ScanOutcome::NoMatch);
+        }
+        text
     };
-    // SIMD whole-file prefilter: skip SHA-256 hashing and line splitting on non-matching files.
-    let has_match = match literal_prefilter {
-        Some(prefilter) => prefilter.is_match(content.as_bytes()),
-        None => matcher.is_match(&content),
-    };
-    if !has_match {
-        return Ok(ScanOutcome::NoMatch);
-    }
     let revision = crate::revision(&entry.path, &content);
     Ok(ScanOutcome::Matched(MatchedFile {
         path: entry.path.clone(),
