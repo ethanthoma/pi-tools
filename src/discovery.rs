@@ -640,7 +640,7 @@ fn scan_file(
     if bytes.len() as u64 > crate::FILE_BYTES_MAX {
         return Ok(ScanOutcome::Oversized);
     }
-    if bytes.contains(&0) {
+    if memchr::memchr(0, &bytes).is_some() {
         return Ok(ScanOutcome::Binary);
     }
     let Ok(content) = String::from_utf8(bytes) else {
@@ -813,10 +813,32 @@ pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
             if start > lines.len() {
                 return Err(Failure::new("invalid_cursor", "Cursor line is past EOF"));
             }
-            for line_index in start..lines.len() {
-                if !matcher.is_match(&observed.content[lines[line_index].clone()]) {
-                    continue;
+            // Match-first SIMD fast path for literal queries: jump straight to matching lines.
+            let matching_lines: Vec<usize> = if let Some(ac) = literal_prefilter.as_ref() {
+                let start_byte = if start < lines.len() {
+                    lines[start].start
+                } else {
+                    observed.content.len()
+                };
+                let mut hits = Vec::new();
+                let mut last_line: Option<usize> = None;
+                for m in ac.find_iter(&observed.content.as_bytes()[start_byte..]) {
+                    let abs = start_byte + m.start();
+                    let line_idx = lines.partition_point(|r| r.end <= abs);
+                    if line_idx < lines.len() && last_line != Some(line_idx) {
+                        hits.push(line_idx);
+                        last_line = Some(line_idx);
+                    }
                 }
+                hits
+            } else {
+                (start..lines.len())
+                    .filter(|&line_index| {
+                        matcher.is_match(&observed.content[lines[line_index].clone()])
+                    })
+                    .collect()
+            };
+            for line_index in matching_lines {
                 let first = line_index.saturating_sub(request.context as usize);
                 let end = (line_index + request.context as usize + 1).min(lines.len());
                 let content = &observed.content[lines[first].start..lines[end - 1].end];

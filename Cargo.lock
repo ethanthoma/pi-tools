@@ -212,6 +212,7 @@ dependencies = [
  "globset",
  "ignore",
  "libc",
+ "memchr",
  "neo_frizbee",
  "regex",
  "serde",

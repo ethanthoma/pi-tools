@@ -350,15 +350,17 @@ fn same_file_state(first: &Metadata, second: &Metadata) -> bool {
 }
 
 fn line_ranges(content: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = content.as_bytes();
+    let mut ranges = Vec::new();
     let mut start = 0;
-    content
-        .split_inclusive('\n')
-        .map(|line| {
-            let range = start..start + line.len();
-            start = range.end;
-            range
-        })
-        .collect()
+    for end in memchr::memchr_iter(b'\n', bytes) {
+        ranges.push(start..end + 1);
+        start = end + 1;
+    }
+    if start < bytes.len() {
+        ranges.push(start..bytes.len());
+    }
+    ranges
 }
 
 fn read_file(
