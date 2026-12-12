@@ -210,27 +210,23 @@ fn myers_levenshtein<'a>(mut a: &'a [u8], mut b: &'a [u8]) -> usize {
         for (i, &byte) in a.iter().enumerate() {
             peq[byte as usize] |= 1_u64 << i;
         }
+        let mask = if a.len() == 64 {
+            !0_u64
+        } else {
+            (1_u64 << a.len()) - 1
+        };
         let mut pv = !0_u64;
         let mut mv = 0_u64;
-        let mut score = a.len();
-        let high_bit = 1_u64 << (a.len() - 1);
         for &byte in b {
             let eq = peq[byte as usize];
             let xv = eq | mv;
             let xh = (((eq & pv).wrapping_add(pv)) ^ pv) | eq;
-            let ph = mv | !(xh | pv);
-            let mh = pv & xh;
-            if ph & high_bit != 0 {
-                score += 1;
-            } else if mh & high_bit != 0 {
-                score -= 1;
-            }
-            let ph_shift = (ph << 1) | 1;
-            let mh_shift = mh << 1;
-            pv = mh_shift | !(xv | ph_shift);
-            mv = ph_shift & xv;
+            let nph = ((xh | pv) & !mv) << 1;
+            let mh = (pv & xh) << 1;
+            pv = (xv & mh) | (!xv & nph);
+            mv = xv & !nph;
         }
-        return score;
+        return b.len() + (pv & mask).count_ones() as usize - (mv & mask).count_ones() as usize;
     }
     // Bounded fallback for patterns > 64 bytes: compare first 64 bytes.
     myers_levenshtein(&a[..64], &b[..b.len().min(96)]) + b.len().saturating_sub(a.len())
