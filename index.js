@@ -171,6 +171,14 @@ function tool_result(data, numbered = true) {
 		case "searched":
 			text = `${data.root}\ncomplete: ${data.complete}, next_cursor: ${data.next_cursor}\nskipped binary: ${data.skipped.binary}, oversized: ${data.skipped.oversized}\n\n${data.matches.map((/** @type {any} */ match) => `${match.path}:${match.line}\nrevision: ${match.revision}\nlines: ${match.start_line}-${match.end_line}\n${match.content}`).join("\n\n")}`;
 			break;
+		case "patched":
+			text = data.files
+				.map(
+					(/** @type {any} */ f) =>
+						`${f.action}: ${f.path}${f.revision ? ` (${f.revision})` : ""}`,
+				)
+				.join("\n");
+			break;
 	}
 	return {
 		content: [{ type: /** @type {"text"} */ ("text"), text }],
@@ -373,6 +381,45 @@ export default function register(pi) {
 					await request({ ...params, operation, path }, signal),
 				);
 			});
+		},
+	});
+
+	pi.registerTool({
+		name: "apply_patch",
+		label: "Apply Patch",
+		description:
+			"Apply a Codex-style multi-file patch (*** Begin Patch ... *** Add/Update/Delete File ... *** End Patch). Pre-validates every hunk for a unique context match before writing any file. Returns updated file revisions.",
+		promptSnippet:
+			"Apply multi-file add/update/delete/move patches with unique context matching",
+		promptGuidelines: [
+			"Use apply_patch for multi-file or multi-hunk edits instead of rewriting whole files with write.",
+		],
+		parameters: Type.Object({
+			patch: Type.String({
+				minLength: 1,
+				description: "Patch text enclosed in *** Begin Patch and *** End Patch",
+			}),
+		}),
+		outputSchema: Type.Union([
+			Type.Object({
+				kind: Type.Literal("patched"),
+				files: Type.Array(
+					Type.Object({
+						path: Type.String(),
+						action: Type.String(),
+						revision: Type.Union([Type.String(), Type.Null()]),
+					}),
+				),
+			}),
+			failure_schema,
+		]),
+		async execute(_id, params, signal, _on_update, context) {
+			return tool_result(
+				await request(
+					{ operation: "apply_patch", root: context.cwd, patch: params.patch },
+					signal,
+				),
+			);
 		},
 	});
 }

@@ -8,6 +8,7 @@ use std::time::Duration;
 use xattr::FileExt;
 
 mod discovery;
+mod patch;
 
 const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const REQUEST_BYTES_MAX: u64 = 2 * FILE_BYTES_MAX;
@@ -126,6 +127,7 @@ enum Request {
     },
     Find(discovery::FindRequest),
     Search(discovery::SearchRequest),
+    ApplyPatch(patch::PatchRequest),
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -172,6 +174,9 @@ enum Response {
     },
     Found(discovery::FindPage),
     Searched(discovery::SearchPage),
+    Patched {
+        files: Vec<patch::PatchedFile>,
+    },
     Error(Failure),
 }
 
@@ -255,6 +260,9 @@ fn execute(request: Request) -> Result<Response> {
         Request::Create { path, content } => create_file(&path, &content),
         Request::Find(request) => discovery::find(request).map(Response::Found),
         Request::Search(request) => discovery::search(request).map(Response::Searched),
+        Request::ApplyPatch(request) => Ok(Response::Patched {
+            files: patch::apply_patch(request)?,
+        }),
     }
 }
 
