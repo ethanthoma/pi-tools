@@ -416,8 +416,17 @@ export default function register_monitor(pi) {
 	/** @type {Set<Promise<any>>} */
 	const inflight = new Set();
 	/** @param {unknown} error */
+	let last_report_msg = "";
+	let last_report_ms = 0;
+	let reconciling = false;
+	/** @param {unknown} error */
 	function report(error) {
-		console.error(`Monitor: ${error_message(error)}`);
+		const msg = error_message(error);
+		const now = Date.now();
+		if (msg === last_report_msg && now - last_report_ms < 30_000) return;
+		last_report_msg = msg;
+		last_report_ms = now;
+		console.error(`Monitor: ${msg}`);
 	}
 	/** @param {MonitorJob} job @param {number} sequence */
 	function acknowledge(job, sequence) {
@@ -816,24 +825,29 @@ export default function register_monitor(pi) {
 					await refresh(job, true).catch(report);
 				}
 				timer = setInterval(() => {
-					if (lifecycle !== "open") return;
+					if (lifecycle !== "open" || reconciling) return;
+					reconciling = true;
 					// OS watchers can coalesce or lose events. This bounded host-side
 					// reconciliation never asks the model to poll command output.
 					void Promise.allSettled(
 						[...jobs.values()].map((job) => refresh(job, !job.completion)),
-					).then((results) => {
-						for (const result of results)
-							if (result.status === "rejected") report(result.reason);
-						if (context?.isIdle() && !context.hasPendingMessages()) {
-							const seen = history_acknowledgements(context);
-							for (const job of jobs.values())
-								for (const sequence of seen.get(job.metadata.id) ?? [])
-									acknowledge(job, sequence);
-							for (const [key, since] of queued)
-								if (Date.now() - since > 5000) queued.delete(key);
-						}
-						schedule_notifications();
-					});
+					)
+						.then((results) => {
+							for (const result of results)
+								if (result.status === "rejected") report(result.reason);
+							if (context?.isIdle() && !context.hasPendingMessages()) {
+								const seen = history_acknowledgements(context);
+								for (const job of jobs.values())
+									for (const sequence of seen.get(job.metadata.id) ?? [])
+										acknowledge(job, sequence);
+								for (const [key, since] of queued)
+									if (Date.now() - since > 5000) queued.delete(key);
+							}
+							schedule_notifications();
+						})
+						.finally(() => {
+							reconciling = false;
+						});
 				}, 2000);
 				timer.unref();
 			})();
