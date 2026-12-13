@@ -283,7 +283,7 @@ export default function register(pi) {
 		promptSnippet: "Read text with revisions, explicit completeness, or images",
 		promptGuidelines: [
 			"Read relevant content before editing and copy its revision. Search revisions also cover the lines returned in a match. In codemode, read returns an object: use result.content, not the whole result, as file text. Check kind and complete before parsing a whole document.",
-			"Use read mode=complete for JSON parsing. A complete read errors rather than truncates. Window reads return next_line without adding annotations to content.",
+			"Use read mode=complete for JSON up to 32 KiB. For larger JSON, use jq to select fields instead of parsing partial windows. Window reads return next_line without adding annotations to content.",
 		],
 		parameters: Type.Object({
 			path: Type.String(),

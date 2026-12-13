@@ -363,6 +363,14 @@ fn line_ranges(content: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
+fn read_budget_hint(size: usize, fallback: &str) -> String {
+    if size <= OUTPUT_BYTES_MAX {
+        format!("Retry with max_bytes={size}.")
+    } else {
+        format!("The limit is {OUTPUT_BYTES_MAX} bytes. {fallback}")
+    }
+}
+
 fn read_file(
     path: &Path,
     mode: ReadMode,
@@ -374,18 +382,21 @@ fn read_file(
         return Err(Failure::new("invalid_budget", "max_bytes must be 1..32768"));
     }
     let snapshot = snapshot(path)?;
+    let size = snapshot.content.len();
+    if matches!(mode, ReadMode::Complete) && size > max_bytes {
+        let hint = read_budget_hint(
+            size,
+            "Use window mode for text or select fields with jq for JSON.",
+        );
+        return Err(Failure::new(
+            "read_too_large",
+            format!("File is {size} bytes, exceeding max_bytes={max_bytes}. {hint}"),
+        ));
+    }
     let lines = line_ranges(&snapshot.content);
     let total_lines = lines.len() as u32;
     let (start, end) = match mode {
-        ReadMode::Complete => {
-            if snapshot.content.len() > max_bytes {
-                return Err(Failure::new(
-                    "read_too_large",
-                    "Complete read exceeds max_bytes. Use a windowed read.",
-                ));
-            }
-            (0, lines.len())
-        }
+        ReadMode::Complete => (0, lines.len()),
         ReadMode::Window => {
             if offset == 0 || limit == 0 || limit > WINDOW_LINES_MAX {
                 return Err(Failure::new(
@@ -414,9 +425,13 @@ fn read_file(
                 end += 1;
             }
             if end == start && start < lines.len() {
+                let size = lines[start].len();
+                let hint = read_budget_hint(size, "Use a command to extract part of this line.");
                 return Err(Failure::new(
                     "line_too_large",
-                    "Next line exceeds max_bytes. Increase the budget, up to 32768 bytes.",
+                    format!(
+                        "Line {offset} is {size} bytes, exceeding max_bytes={max_bytes}. {hint}"
+                    ),
                 ));
             }
             (start, end)

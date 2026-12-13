@@ -83,12 +83,14 @@ fn paginated_reads_reassemble_exact_bytes_and_complete_reads_refuse_truncation()
     assert_eq!(content, source);
     assert!(complete);
     assert_eq!(next_line, None);
-    assert_eq!(
-        read_file(&path, ReadMode::Complete, 1, 1, 8)
-            .err()
-            .ok_or("Expected refusal")?
-            .error,
-        "read_too_large"
+    let refusal = read_file(&path, ReadMode::Complete, 1, 1, 8)
+        .err()
+        .ok_or("Expected refusal")?;
+    assert_eq!(refusal.error, "read_too_large");
+    assert!(
+        refusal
+            .message
+            .contains(&format!("Retry with max_bytes={}", source.len()))
     );
     let Response::Read {
         content, next_line, ..
@@ -98,6 +100,15 @@ fn paginated_reads_reassemble_exact_bytes_and_complete_reads_refuse_truncation()
     };
     assert!(content.is_empty());
     assert_eq!(next_line, None);
+    fs::write(&path, "x".repeat(OUTPUT_BYTES_MAX + 1))?;
+    for mode in [ReadMode::Complete, ReadMode::Window] {
+        let refusal = read_file(&path, mode, 1, 1, OUTPUT_BYTES_MAX)
+            .err()
+            .ok_or("Expected refusal")?;
+        assert!(refusal.message.contains("32769 bytes"));
+        assert!(refusal.message.contains("max_bytes=32768"));
+        assert!(!refusal.message.contains("Retry"));
+    }
     Ok(())
 }
 
