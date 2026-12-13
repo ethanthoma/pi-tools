@@ -176,7 +176,14 @@ export default function register_browser(pi) {
 			delta_x: Type.Optional(Type.Number()),
 			delta_y: Type.Optional(Type.Number()),
 			ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 30000 })),
-			timeout_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 30000 })),
+			timeout_ms: Type.Optional(
+				Type.Integer({
+					minimum: 100,
+					maximum: 30000,
+					description:
+						"Client response deadline in milliseconds. For wait, sets the condition timeout instead.",
+				}),
+			),
 			expression: Type.Optional(Type.String({ maxLength: 16384 })),
 			full_page: Type.Optional(Type.Boolean()),
 			clear: Type.Optional(Type.Boolean()),
@@ -185,9 +192,14 @@ export default function register_browser(pi) {
 			target_id: Type.Optional(Type.String({ maxLength: 256 })),
 		}),
 		async execute(_id, params, signal) {
+			const { timeout_ms, ...request } = params;
+			const waiting = request.operation === "wait";
 			const payload =
-				params.operation === "navigate" ? { ...params, chromium } : params;
-			const reply = await worker.call(payload, { signal, timeout_ms: 45_000 });
+				request.operation === "navigate" ? { ...request, chromium } : request;
+			const reply = await worker.call(waiting ? params : payload, {
+				signal,
+				timeout_ms: waiting ? 45_000 : (timeout_ms ?? 45_000),
+			});
 			if (!reply.ok) {
 				const err = {
 					kind: "error",

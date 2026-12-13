@@ -23,7 +23,7 @@ const STOP_GRACE: Duration = Duration::from_millis(500);
 #[derive(Deserialize)]
 struct ServeEnvelope {
     id: u64,
-    request: Control,
+    request: serde_json::Value,
 }
 
 fn serve() -> io::Result<()> {
@@ -44,7 +44,7 @@ fn serve() -> io::Result<()> {
                 Ok(envelope) => {
                     let result =
                         (|| -> io::Result<serde_json::Value> {
-                            match envelope.request {
+                            match serde_json::from_value::<Control>(envelope.request)? {
                                 Control::Run(request) => serde_json::to_value(supervise(request)?)
                                     .map_err(io::Error::other),
                                 Control::Reserve(request) => store::reserve(request),

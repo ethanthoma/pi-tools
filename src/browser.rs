@@ -47,7 +47,7 @@ const LOG_BUFFER_MAX: usize = 200;
 #[derive(Deserialize)]
 struct Envelope {
     id: u64,
-    request: Request,
+    request: Value,
 }
 
 #[derive(Deserialize)]
@@ -198,21 +198,41 @@ fn serve() -> io::Result<()> {
         let reply = if read > REQUEST_BYTES_MAX || line.last() != Some(&b'\n') {
             json!({"id": 0, "ok": false, "error": "Request exceeds 1 MiB"})
         } else {
-            match serde_json::from_slice::<Envelope>(&line) {
-                Ok(envelope) => match dispatch(&mut session, envelope.request) {
-                    Ok(value) => json!({"id": envelope.id, "ok": true, "value": value}),
-                    Err(error) => {
-                        json!({"id": envelope.id, "ok": false, "error": error.to_string()})
-                    }
-                },
-                Err(error) => json!({"id": 0, "ok": false, "error": error.to_string()}),
-            }
+            reply_to(&mut session, &line)
         };
         serde_json::to_writer(&mut stdout, &reply)?;
         stdout.write_all(b"\n")?;
         stdout.flush()?;
     }
     Ok(())
+}
+
+fn reply_to(session: &mut Option<CdpSession>, line: &[u8]) -> Value {
+    let envelope = match serde_json::from_slice::<Envelope>(line) {
+        Ok(envelope) => envelope,
+        Err(error) => return json!({"id": 0, "ok": false, "error": error.to_string()}),
+    };
+    let result = serde_json::from_value(envelope.request)
+        .map_err(io::Error::other)
+        .and_then(|request| dispatch(session, request));
+    match result {
+        Ok(value) => json!({"id": envelope.id, "ok": true, "value": value}),
+        Err(error) => {
+            if matches!(
+                error.kind(),
+                io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::WouldBlock
+            ) {
+                // Never replay a command. A later navigate opens a fresh connection.
+                session.take();
+            }
+            json!({"id": envelope.id, "ok": false, "error": error.to_string()})
+        }
+    }
 }
 
 fn require_session(session: &mut Option<CdpSession>) -> io::Result<&mut CdpSession> {
@@ -1501,6 +1521,21 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::thread;
+
+    #[test]
+    fn invalid_browser_requests_keep_their_worker_id() {
+        let reply = reply_to(
+            &mut None,
+            br#"{"id":17,"request":{"operation":"snapshot","url":"about:blank"}}"#,
+        );
+        assert_eq!(reply["id"], 17);
+        assert_eq!(reply["ok"], false);
+        assert!(
+            reply["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("url"))
+        );
+    }
 
     #[test]
     fn websocket_frame_round_trip_and_port_parsing() -> io::Result<()> {
