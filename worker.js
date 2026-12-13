@@ -184,6 +184,8 @@ export class Worker {
 				resolve();
 				return;
 			}
+			// Keep the event loop alive until the awaited shutdown completes.
+			child.ref();
 			child.once("close", () => resolve());
 			child.stdin.end();
 			child.kill();
