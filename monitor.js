@@ -277,7 +277,7 @@ const receipt_schema = Type.Object(
 	{
 		id: id_schema,
 		sequences: Type.Array(Type.Integer({ minimum: 1, maximum: 258 }), {
-			maxItems: 8,
+			maxItems: 258,
 		}),
 		call_id: Type.String({ minLength: 1 }),
 	},
@@ -409,8 +409,8 @@ export default function register_monitor(pi) {
 	let lifecycle = "open";
 	/** @type {ReturnType<typeof setInterval> | undefined} */
 	let timer;
-	/** @type {ReturnType<typeof setTimeout> | undefined} */
-	let notification_timer;
+	/** @type {(() => void) | undefined} */
+	let cancel_notification;
 	/** @type {Promise<void> | undefined} */
 	let flushing;
 	/** @type {Set<Promise<any>>} */
@@ -424,6 +424,20 @@ export default function register_monitor(pi) {
 		if (job.retired) return;
 		job.consumed.add(sequence);
 		queued.delete(`${job.metadata.id}:${sequence}`);
+	}
+	/** @param {MonitorJob} job @param {MonitorEvent[]} events @param {string} call_id */
+	function record_receipt(job, events, call_id) {
+		const sequences = events
+			.filter(
+				(event) =>
+					event.kind !== "started" && !job.consumed.has(event.sequence),
+			)
+			.map((event) => event.sequence);
+		if (!sequences.length) return;
+		const receipt = { id: job.metadata.id, sequences, call_id };
+		pi.appendEntry("pi-monitor-receipt", receipt);
+		foreground_receipts.push(receipt);
+		for (const sequence of sequences) acknowledge(job, sequence);
 	}
 	/** @param {import('@earendil-works/pi-coding-agent').ExtensionContext} ctx */
 	function history_acknowledgements(ctx) {
@@ -473,29 +487,42 @@ export default function register_monitor(pi) {
 		}
 		return result;
 	}
+	/** @param {MonitorJob} job @param {MonitorEvent} event */
+	function pending(job, event) {
+		return (
+			event.kind !== "started" &&
+			!job.consumed.has(event.sequence) &&
+			!queued.has(`${job.metadata.id}:${event.sequence}`)
+		);
+	}
 	function schedule_notifications() {
-		if (lifecycle !== "open" || notification_timer || flushing) return;
-		notification_timer = setTimeout(() => {
-			notification_timer = undefined;
-			flushing = flush_notifications()
-				.catch(report)
-				.finally(() => {
-					flushing = undefined;
-					if (
-						[...jobs.values()].some(
-							(job) =>
-								!job.foreground &&
-								job.events.some(
-									(/** @type {MonitorEvent} */ event) =>
-										event.kind !== "started" &&
-										!job.consumed.has(event.sequence) &&
-										!queued.has(`${job.metadata.id}:${event.sequence}`),
-								),
-						)
-					)
-						schedule_notifications();
-				});
-		}, 100);
+		if (lifecycle !== "open" || cancel_notification || flushing) return;
+		if (
+			![...jobs.values()].some(
+				(job) =>
+					!job.foreground && job.events.some((event) => pending(job, event)),
+			)
+		)
+			return;
+		if (context?.isIdle()) {
+			const timeout = setTimeout(() => void dispatch("followUp"), 100);
+			cancel_notification = () => clearTimeout(timeout);
+		} else {
+			// Pi cannot retract a queued follow-up. Wait for all tool receipts,
+			// then deliver unread events before the next provider request.
+			cancel_notification = pi.on("turn_end", async (event) => {
+				if (event.outcome === "completed") await dispatch("steer");
+			});
+		}
+	}
+	/** @param {"steer" | "followUp"} delivery */
+	async function dispatch(delivery) {
+		cancel_notification?.();
+		cancel_notification = undefined;
+		flushing = flush_notifications(delivery).catch(report);
+		await flushing;
+		flushing = undefined;
+		schedule_notifications();
 	}
 	/** @param {MonitorJob} job */
 	function states(job) {
@@ -546,24 +573,16 @@ export default function register_monitor(pi) {
 			preview_truncated: window.offset > 0,
 		};
 	}
-	async function flush_notifications() {
-		if (
-			lifecycle !== "open" ||
-			(queued.size > 0 && context && !context.isIdle())
-		)
-			return;
+	/** @param {"steer" | "followUp"} delivery */
+	async function flush_notifications(delivery) {
+		if (lifecycle !== "open") return;
 		const events = [];
 		const keys = [];
 		for (const job of jobs.values()) {
 			if (job.foreground || job.retired) continue;
 			for (const event of job.events) {
 				const key = `${job.metadata.id}:${event.sequence}`;
-				if (
-					event.kind === "started" ||
-					job.consumed.has(event.sequence) ||
-					queued.has(key)
-				)
-					continue;
+				if (!pending(job, event)) continue;
 				const record = {
 					...summary(job),
 					...event,
@@ -590,6 +609,7 @@ export default function register_monitor(pi) {
 			}
 		}
 		if (!events.length || lifecycle !== "open") return;
+		if (delivery === "followUp" && !context?.isIdle()) return;
 		for (const key of keys) queued.set(key, Date.now());
 		try {
 			pi.sendMessage(
@@ -599,7 +619,7 @@ export default function register_monitor(pi) {
 					display: true,
 					details: { kind: "monitor_events", events },
 				},
-				{ deliverAs: "followUp", triggerTurn: true },
+				{ deliverAs: delivery, triggerTurn: true },
 			);
 		} catch (error) {
 			for (const key of keys) queued.delete(key);
@@ -964,18 +984,7 @@ export default function register_monitor(pi) {
 					)
 					.slice(0, 8);
 				const result = { ...(await snapshot(job)), events };
-				if (events.length) {
-					const receipt = {
-						id: job.metadata.id,
-						sequences: events.map(
-							(/** @type {MonitorEvent} */ event) => event.sequence,
-						),
-						call_id,
-					};
-					pi.appendEntry("pi-monitor-receipt", receipt);
-					foreground_receipts.push(receipt);
-					for (const sequence of receipt.sequences) acknowledge(job, sequence);
-				}
+				record_receipt(job, events, call_id);
 				return result;
 			} catch (error) {
 				return {
@@ -1027,29 +1036,11 @@ export default function register_monitor(pi) {
 				error: "unknown_monitor",
 				message: "This session does not own a retained job with that id",
 			};
-		/** @param {MonitorJob} target */
-		const consume_completion = (target) => {
-			if (!target.completion) return;
-			const sequences = target.events
-				.filter(
-					(/** @type {MonitorEvent} */ event) =>
-						event.kind !== "started" && !target.consumed.has(event.sequence),
-				)
-				.map((/** @type {MonitorEvent} */ event) => event.sequence);
-			if (!sequences.length) return;
-			const receipt = {
-				id: target.metadata.id,
-				sequences,
-				call_id,
-			};
-			pi.appendEntry("pi-monitor-receipt", receipt);
-			foreground_receipts.push(receipt);
-			for (const sequence of sequences) acknowledge(target, sequence);
-		};
+
 		switch (request.operation) {
 			case "status": {
 				const result = await snapshot(job);
-				consume_completion(job);
+				if (job.completion) record_receipt(job, job.events, call_id);
 				return result;
 			}
 			case "read": {
@@ -1058,7 +1049,8 @@ export default function register_monitor(pi) {
 					request.tail ? undefined : (request.offset ?? 0),
 					request.max_bytes ?? 4096,
 				);
-				if (window.eof) consume_completion(job);
+				if (window.eof && job.completion)
+					record_receipt(job, job.events, call_id);
 				return {
 					kind: "log",
 					id: job.metadata.id,
@@ -1073,6 +1065,7 @@ export default function register_monitor(pi) {
 							event.sequence > (request.after_sequence ?? 0),
 					)
 					.slice(0, request.limit ?? 8);
+				record_receipt(job, events, call_id);
 				return {
 					kind: "events",
 					id: job.metadata.id,
@@ -1255,12 +1248,14 @@ export default function register_monitor(pi) {
 		}
 		schedule_notifications();
 	});
-	pi.on("agent_end", () => {
+	pi.on("agent_settled", () => {
+		cancel_notification?.();
+		cancel_notification = undefined;
 		schedule_notifications();
 	});
 	pi.on("session_shutdown", async () => {
 		lifecycle = "closing";
-		if (notification_timer) clearTimeout(notification_timer);
+		cancel_notification?.();
 		if (timer) clearInterval(timer);
 		for (const job of jobs.values()) {
 			job.change();

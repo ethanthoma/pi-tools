@@ -67,8 +67,10 @@ await tools.monitor({
 });
 ```
 
-Jobs survive reloads, session switches, and Pi crashes. Transitions and
-completions wake the owning session automatically—no polling required. Use
+Jobs survive reloads, session switches, and Pi crashes. When Pi is busy, the
+monitor delivers unread events after the current turn's tool results, before the
+next model request. Events returned by a successful `events` call do not wake
+the session again. When Pi is idle, unread events trigger a follow-up. Use
 `status`, `read`, `events`, `cancel`, `forget`, and `prune` to inspect or clean
 up jobs.
 

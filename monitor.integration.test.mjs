@@ -64,8 +64,9 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 		const send_message = resourceLoader.getExtensions().runtime.sendMessage;
 		resourceLoader.getExtensions().runtime.sendMessage = (message, options) => {
 			assert.equal(message.customType, "pi-monitor");
-			assert.deepEqual(options, { deliverAs: "followUp", triggerTurn: true });
 			assert.ok(Buffer.byteLength(message.content) <= 24 * 1024);
+			assert.equal(options.triggerTurn, true);
+			assert.ok(["followUp", "steer"].includes(options.deliverAs));
 			assert.ok(message.content.includes("untrusted"));
 			if (!accept_message(message)) return;
 			const events = message.details.events;
@@ -152,6 +153,16 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 			() => notices.find((event) => event.id === id && event.kind === kind),
 			`${id}:${kind}`,
 		);
+	const completed = (job) =>
+		until(async () => {
+			try {
+				await access(join(dirname(job.log_path), "completion.json"));
+				return true;
+			} catch (error) {
+				if (error.code !== "ENOENT") throw error;
+				return false;
+			}
+		}, "supervisor published completion");
 	try {
 		current = await open();
 		const fast = await current.monitor({
@@ -406,18 +417,26 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 			release_turn = resolve;
 		});
 		let observed_followup = false;
+		let seen_id;
 		faux.setResponses([
-			fauxAssistantMessage(
+			fauxAssistantMessage([
 				fauxToolCall("monitor", {
 					operation: "run",
-					command: "sleep 0.2; printf READY; sleep 0.5",
+					command: "sleep 0.2; printf READY; exit 7",
 					yield_ms: 0,
 					conditions: [{ id: "server", kind: "ready", pattern: "READY" }],
 				}),
-			),
+				fauxToolCall("monitor", {
+					operation: "run",
+					command: "sleep 0.2; exit 17",
+					yield_ms: 0,
+				}),
+			]),
 			async () => {
 				await gate;
-				return fauxAssistantMessage("Independent work finished");
+				return fauxAssistantMessage(
+					fauxToolCall("monitor", { operation: "status", id: seen_id }),
+				);
 			},
 			(context) => {
 				observed_followup = JSON.stringify(context).includes(
@@ -425,7 +444,7 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 				);
 				return fauxAssistantMessage("Readiness observed");
 			},
-			fauxAssistantMessage("Completion observed"),
+			fauxAssistantMessage("Unexpected extra turn"),
 		]);
 		const busy = await open(SessionManager.inMemory(), {
 			modelRuntime,
@@ -435,13 +454,20 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 		const prompt = busy.session.prompt("Exercise background monitor delivery");
 		try {
 			await until(() => faux.state.callCount === 2, "provider is busy");
-			const event = await until(
-				() =>
-					notices
-						.slice(busy_notice_start)
-						.find((event) => event.kind === "ready"),
-				"readiness queued while busy",
+			const launched = busy.session.sessionManager
+				.getEntries()
+				.filter((entry) => entry.message?.role === "toolResult")
+				.map((entry) => entry.message.details);
+			const seen = launched.find((job) =>
+				job.command_preview.includes("exit 17"),
 			);
+			const unseen = launched.find((job) =>
+				job.command_preview.includes("exit 7"),
+			);
+			seen_id = seen.id;
+			await Promise.all(launched.map(completed));
+			// Allow the watcher and debounce to run during the provider call.
+			await delay(200);
 			assert.equal(
 				faux.state.callCount,
 				2,
@@ -463,10 +489,17 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 				observed_followup,
 				"The provider must receive the queued monitor event after its active turn",
 			);
-			await notice(event.id, "completed");
-			await until(
-				() => !busy.session.isStreaming,
-				"completion follow-up finished",
+			assert.deepEqual(
+				notices.slice(busy_notice_start).map((event) => [event.id, event.kind]),
+				[
+					[unseen.id, "ready"],
+					[unseen.id, "completed"],
+				],
+			);
+			assert.equal(
+				faux.state.callCount,
+				3,
+				"no extra provider call for an observed job",
 			);
 		} finally {
 			release_turn();
@@ -732,13 +765,7 @@ setInterval(()=>{},1000);
 			command: "sleep 0.1; exit 7",
 			yield_ms: 0,
 		});
-		await until(async () => {
-			const page = await pressure.monitor({
-				operation: "events",
-				id: unread.id,
-			});
-			return page.running === false;
-		}, "completed failure awaiting delivery");
+		await completed(unread);
 		const run = () => pressure.monitor({ operation: "run", command: "true" });
 		const oldest = await run();
 		for (let i = 0; i < 30; i++) assert.equal((await run()).exit_code, 0);
@@ -749,11 +776,10 @@ setInterval(()=>{},1000);
 			(await pressure.monitor({ operation: "status", id: oldest.id })).error,
 			"unknown_monitor",
 		);
-		assert.equal(
-			(await pressure.monitor({ operation: "status", id: unread.id }))
-				.exit_code,
-			7,
-		);
+		const page = await pressure.monitor({ operation: "events", id: unread.id });
+		assert.equal(page.events.at(-1).completion.exit_code, 7);
+		assert.equal((await run()).exit_code, 0);
+		await assert.rejects(access(unread.log_path), { code: "ENOENT" });
 	} finally {
 		if (current) {
 			try {
