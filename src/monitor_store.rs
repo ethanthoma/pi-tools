@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 
 pub const EVENTS_MAX: usize = 256;
 pub const JOURNAL_BYTES_MAX: u64 = 1024 * 1024;
+const RETAINED_MAX: usize = 128;
+const RETAINED_PER_OWNER_MAX: usize = 32;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +111,7 @@ pub fn reserve(request: Reservation) -> io::Result<serde_json::Value> {
     }
     // Recheck the controller's oldest-first shortlist under the registry lock.
     let mut evicted = None;
-    if count >= 128 || owned.len() >= 32 {
+    if count >= RETAINED_MAX || owned.len() >= RETAINED_PER_OWNER_MAX {
         for id in &request.acknowledged {
             if owned.contains(OsStr::new(id)) && remove_completed(&owner.join(id))? {
                 evicted = Some(id);
@@ -123,6 +125,8 @@ pub fn reserve(request: Reservation) -> io::Result<serde_json::Value> {
             }));
         }
     }
+    debug_assert!(count < RETAINED_MAX || evicted.is_some());
+    debug_assert!(owned.len() < RETAINED_PER_OWNER_MAX || evicted.is_some());
     directory(&owner)?;
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     if let Err(error) = atomic_json(&path.join("metadata.json"), metadata) {

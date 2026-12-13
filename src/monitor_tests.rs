@@ -384,53 +384,98 @@ fn registry_retention_and_global_running_limits_are_shared_across_sessions() -> 
     }
     assert!(released.is_ok());
     drop(released);
+    let root = directory.path();
     for index in 0..128 {
-        let owner = format!("{:064x}", index / 32);
-        let metadata = types::Metadata {
-            format_version: 1,
-            id: format!("00000000-0000-0000-0000-{index:012x}"),
-            owner,
-            command_preview: "test".into(),
-            created_ms: 1,
-            conditions: Vec::new(),
-        };
-        store::reserve(store::Reservation {
-            root: directory.path().into(),
-            metadata,
-            acknowledged: Vec::new(),
-        })?;
+        let job = reservation(root, index / 32, index);
+        let result = store::reserve(job)?;
+        assert_eq!(result["kind"], "reserved");
     }
-    let extra = || store::Reservation {
-        root: directory.path().into(),
+    let mut extra = reservation(root, 4, 128);
+    let first = reservation(root, 0, 0).metadata;
+    store::inspect(&root.join(first.owner).join(&first.id))?;
+    extra.acknowledged.push(first.id);
+    let blocked = store::reserve(extra)?;
+    assert_eq!(blocked["error"], "monitor_limit");
+    let removed = store::prune(root, 2)?;
+    assert_eq!(removed, 1);
+    let resumed = store::reserve(reservation(root, 4, 128))?;
+    assert_eq!(resumed["kind"], "reserved");
+    Ok(())
+}
+
+fn reservation(root: &std::path::Path, owner: u32, index: u32) -> store::Reservation {
+    store::Reservation {
+        root: root.into(),
         acknowledged: Vec::new(),
         metadata: types::Metadata {
             format_version: 1,
-            id: "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
-            owner: "f".repeat(64),
+            id: format!("00000000-0000-0000-0000-{index:012x}"),
+            owner: format!("{owner:064x}"),
             command_preview: "test".into(),
             created_ms: 1,
             conditions: Vec::new(),
         },
-    };
-    assert_eq!(store::reserve(extra())?["error"], "monitor_limit");
-    let completed = directory
-        .path()
-        .join(format!("{:064x}", 0))
-        .join("00000000-0000-0000-0000-000000000000");
-    store::inspect(&completed)?;
-    let replacement = |owner| {
-        let mut request = extra();
-        request.metadata.owner = format!("{owner:064x}");
-        request
-            .acknowledged
-            .push("00000000-0000-0000-0000-000000000000".into());
-        request
-    };
-    assert_eq!(store::reserve(replacement(1))?["error"], "monitor_limit");
-    let lease = store::Journal::open(&completed)?;
-    assert_eq!(store::reserve(replacement(0))?["error"], "monitor_limit");
-    drop(lease);
-    assert_eq!(store::prune(directory.path(), 2)?, 1);
-    assert_eq!(store::reserve(extra())?["kind"], "reserved");
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum JobState {
+    Running,
+    Unread,
+    Leased,
+    Acknowledged,
+}
+
+#[hegel::test]
+fn pressure_reclaims_only_the_oldest_eligible_job(tc: hegel::TestCase) {
+    use JobState::*;
+    use hegel::generators as gs;
+    let states = tc.draw(
+        gs::vecs(gs::sampled_from(&[Running, Unread, Leased, Acknowledged]))
+            .min_size(31)
+            .max_size(32),
+    );
+    check_pressure(&states).unwrap_or_else(|error| panic!("{error}"));
+}
+
+fn check_pressure(states: &[JobState]) -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path();
+    let mut leases = Vec::new();
+    let mut next = reservation(root, 0, 32);
+    let owner = root.join(&next.metadata.owner);
+    let completion = serde_json::to_vec(&Completion::failed("generated failure".into()))?;
+    let mut paths = Vec::new();
+    // Seed a retained registry directly. Only the new reservation should need fsync.
+    for (index, state) in states.iter().enumerate() {
+        let metadata = reservation(root, 0, index as u32).metadata;
+        let path = owner.join(&metadata.id);
+        fs::create_dir_all(&path)?;
+        fs::write(path.join("metadata.json"), serde_json::to_vec(&metadata)?)?;
+        if *state != JobState::Running {
+            fs::write(path.join("completion.json"), &completion)?;
+        }
+        if *state == JobState::Leased {
+            leases.push(store::Journal::open(&path)?);
+        }
+        if *state != JobState::Unread {
+            next.acknowledged.push(metadata.id);
+        }
+        paths.push(path);
+    }
+    let full = states.len() == 32;
+    let expected = states
+        .iter()
+        .position(|state| *state == JobState::Acknowledged)
+        .filter(|_| full);
+    let admitted = !full || expected.is_some();
+    let new_path = owner.join(&next.metadata.id);
+    let result = store::reserve(next)?;
+    assert_eq!(result["kind"] == "reserved", admitted);
+    assert_eq!(new_path.try_exists()?, admitted);
+    for (index, path) in paths.iter().enumerate() {
+        let retained = expected != Some(index);
+        assert_eq!(path.try_exists()?, retained, "job {index}");
+    }
     Ok(())
 }

@@ -111,7 +111,7 @@
               root=$(git rev-parse --show-toplevel)
               cd "$root"
               export CARGO_TARGET_DIR="$PWD/target"
-              cargo build --locked
+              cargo build --locked --bins --tests
               ${checkCommands}
               nixfmt --check flake.nix
               export PI_MONITOR_SHELL=${pkgs.runtimeShell}

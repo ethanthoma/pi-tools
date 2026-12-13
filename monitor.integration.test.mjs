@@ -766,11 +766,17 @@ setInterval(()=>{},1000);
 			yield_ms: 0,
 		});
 		await completed(unread);
-		const run = () => pressure.monitor({ operation: "run", command: "true" });
+		const run = async () => {
+			const job = await pressure.monitor({ operation: "run", command: "true" });
+			assert.equal(job.exit_code, 0);
+			// The journal event can precede the supervisor's final atomic rename.
+			await completed(job);
+			return job;
+		};
 		const oldest = await run();
-		for (let i = 0; i < 30; i++) assert.equal((await run()).exit_code, 0);
+		for (let i = 0; i < 30; i++) await run();
 		await access(oldest.log_path);
-		assert.equal((await run()).exit_code, 0);
+		await run();
 		await assert.rejects(access(oldest.log_path), { code: "ENOENT" });
 		assert.equal(
 			(await pressure.monitor({ operation: "status", id: oldest.id })).error,
@@ -778,7 +784,7 @@ setInterval(()=>{},1000);
 		);
 		const page = await pressure.monitor({ operation: "events", id: unread.id });
 		assert.equal(page.events.at(-1).completion.exit_code, 7);
-		assert.equal((await run()).exit_code, 0);
+		await run();
 		await assert.rejects(access(unread.log_path), { code: "ENOENT" });
 	} finally {
 		if (current) {

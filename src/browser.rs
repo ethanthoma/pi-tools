@@ -1522,18 +1522,26 @@ mod tests {
     use std::net::TcpListener;
     use std::thread;
 
-    #[test]
-    fn invalid_browser_requests_keep_their_worker_id() {
-        let reply = reply_to(
-            &mut None,
-            br#"{"id":17,"request":{"operation":"snapshot","url":"about:blank"}}"#,
-        );
-        assert_eq!(reply["id"], 17);
+    #[hegel::test]
+    fn invalid_browser_requests_keep_their_worker_id(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+
+        let id = tc.draw(gs::integers::<u64>().min_value(1));
+        let text = tc.draw(gs::text().max_size(64));
+        let request = tc.draw(gs::sampled_from(&[
+            json!({"operation": "snapshot", "url": text}),
+            json!({"operation": "wait", "timeout_ms": text}),
+            json!({"operation": format!("unknown_{text}")}),
+            json!(text),
+        ]));
+        let envelope = json!({"id": id, "request": request});
+        let reply = reply_to(&mut None, envelope.to_string().as_bytes());
+        assert_eq!(reply["id"], id);
         assert_eq!(reply["ok"], false);
         assert!(
             reply["error"]
                 .as_str()
-                .is_some_and(|error| error.contains("url"))
+                .is_some_and(|error| !error.is_empty())
         );
     }
 

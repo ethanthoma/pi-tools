@@ -445,6 +445,9 @@ fn read_file(
     } else {
         byte_start
     };
+    debug_assert!(start <= end && end <= lines.len());
+    debug_assert!(end > start || start == lines.len());
+    debug_assert!(byte_end - byte_start <= max_bytes);
     Ok(Response::Read {
         path: snapshot.path,
         revision: snapshot.revision,

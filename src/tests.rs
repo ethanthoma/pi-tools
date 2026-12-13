@@ -42,72 +42,96 @@ fn line_edits_agree_with_slice_reference() -> TestResult {
     Ok(())
 }
 
-#[test]
-fn paginated_reads_reassemble_exact_bytes_and_complete_reads_refuse_truncation() -> TestResult {
+#[hegel::test]
+fn reads_preserve_whole_lines_and_exact_byte_budgets(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+
+    let separator = tc.draw(gs::sampled_from(&["\n", "\r\n"]));
+    let mut source = tc
+        .draw(gs::vecs(gs::text().min_codepoint(1).max_size(32)).max_size(16))
+        .join(separator);
+    if tc.draw(gs::booleans()) {
+        let size = tc.draw(
+            gs::integers::<usize>()
+                .min_value(OUTPUT_BYTES_MAX - 1)
+                .max_value(OUTPUT_BYTES_MAX + 1),
+        );
+        source.push_str(&"x".repeat(size));
+    }
+    let limit = tc.draw(gs::integers::<u32>().min_value(1).max_value(16));
+    let budget = tc.draw(
+        gs::integers::<usize>()
+            .min_value(1)
+            .max_value(source.len().clamp(1, OUTPUT_BYTES_MAX)),
+    );
+    check_read_contract(&source, limit, budget).unwrap_or_else(|error| panic!("{error}"));
+}
+
+fn check_read_contract(source: &str, limit: u32, budget: usize) -> TestResult {
     let directory = tempfile::tempdir()?;
-    let path = directory.path().join("data.json");
-    let source = "{\r\n  \"λ\": [1,\r\n    2]\r\n}";
+    let path = directory.path().join("data");
     fs::write(&path, source)?;
-    let mut content = String::new();
+    let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut offset = 1;
+    let mut assembled = String::new();
     loop {
+        let start = (offset - 1) as usize;
+        let first_line_bytes = lines.get(start).map_or(0, |line| line.len());
+        let page_budget = budget.max(first_line_bytes).min(OUTPUT_BYTES_MAX);
+        let page = read_file(&path, ReadMode::Window, offset, limit, page_budget);
+        if first_line_bytes > OUTPUT_BYTES_MAX {
+            let refusal = page.err().ok_or("Split an oversized line")?;
+            assert_eq!(refusal.error, "line_too_large");
+            assert!(!refusal.message.contains("Retry"));
+            break;
+        }
         let Response::Read {
-            content: chunk,
+            content,
             next_line,
             complete,
             ..
-        } = read_file(&path, ReadMode::Window, offset, 1, 32)?
+        } = page?
         else {
-            return Err("Expected read".into());
+            return Err("Expected window".into());
         };
-        assert!(!complete);
-        content.push_str(&chunk);
-        match next_line {
-            Some(next) => {
-                assert!(next > offset);
-                offset = next;
+        let mut expected = String::new();
+        for line in lines[start..].iter().take(limit as usize) {
+            if expected.len() + line.len() > page_budget {
+                break;
             }
-            None => break,
+            expected.push_str(line);
         }
+        assert_eq!(content, expected);
+        assert_eq!(complete, offset == 1 && content == source);
+        assembled.push_str(&content);
+        let Some(next) = next_line else {
+            assert_eq!(assembled, source);
+            break;
+        };
+        assert!(next > offset && next as usize <= lines.len());
+        offset = next;
     }
-    assert_eq!(content.as_bytes(), source.as_bytes());
-    let Response::Read {
-        content,
-        complete,
-        next_line,
-        ..
-    } = read_file(&path, ReadMode::Complete, 1, 1, 100)?
-    else {
-        return Err("Expected complete read".into());
-    };
-    assert_eq!(content, source);
-    assert!(complete);
-    assert_eq!(next_line, None);
-    let refusal = read_file(&path, ReadMode::Complete, 1, 1, 8)
-        .err()
-        .ok_or("Expected refusal")?;
-    assert_eq!(refusal.error, "read_too_large");
-    assert!(
-        refusal
-            .message
-            .contains(&format!("Retry with max_bytes={}", source.len()))
-    );
-    let Response::Read {
-        content, next_line, ..
-    } = read_file(&path, ReadMode::Window, 5, 1, 100)?
-    else {
-        return Err("Expected EOF".into());
-    };
-    assert!(content.is_empty());
-    assert_eq!(next_line, None);
-    fs::write(&path, "x".repeat(OUTPUT_BYTES_MAX + 1))?;
-    for mode in [ReadMode::Complete, ReadMode::Window] {
-        let refusal = read_file(&path, mode, 1, 1, OUTPUT_BYTES_MAX)
-            .err()
-            .ok_or("Expected refusal")?;
-        assert!(refusal.message.contains("32769 bytes"));
-        assert!(refusal.message.contains("max_bytes=32768"));
-        assert!(!refusal.message.contains("Retry"));
+    for max_bytes in [budget, source.len().clamp(1, OUTPUT_BYTES_MAX)] {
+        match read_file(&path, ReadMode::Complete, 1, limit, max_bytes) {
+            Ok(Response::Read {
+                content,
+                complete: true,
+                next_line: None,
+                ..
+            }) if source.len() <= max_bytes => assert_eq!(content, source),
+            Err(error) if source.len() > max_bytes => {
+                assert_eq!(error.error, "read_too_large");
+                assert!(error.message.contains(&format!("{} bytes", source.len())));
+                assert!(error.message.contains(&format!("max_bytes={max_bytes}")));
+                assert_eq!(
+                    error
+                        .message
+                        .contains(&format!("Retry with max_bytes={}", source.len())),
+                    source.len() <= OUTPUT_BYTES_MAX
+                );
+            }
+            other => panic!("Complete read violated the byte budget: {other:?}"),
+        }
     }
     Ok(())
 }

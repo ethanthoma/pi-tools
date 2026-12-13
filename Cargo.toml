@@ -26,6 +26,9 @@ similar = "2"
 tempfile = "3"
 xattr = "1"
 
+[dev-dependencies]
+hegeltest = "0.54"
+
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
