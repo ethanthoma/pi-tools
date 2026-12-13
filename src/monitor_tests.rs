@@ -397,10 +397,12 @@ fn registry_retention_and_global_running_limits_are_shared_across_sessions() -> 
         store::reserve(store::Reservation {
             root: directory.path().into(),
             metadata,
+            acknowledged: Vec::new(),
         })?;
     }
     let extra = || store::Reservation {
         root: directory.path().into(),
+        acknowledged: Vec::new(),
         metadata: types::Metadata {
             format_version: 1,
             id: "ffffffff-ffff-ffff-ffff-ffffffffffff".into(),
@@ -410,13 +412,25 @@ fn registry_retention_and_global_running_limits_are_shared_across_sessions() -> 
             conditions: Vec::new(),
         },
     };
-    assert!(store::reserve(extra()).is_err());
+    assert_eq!(store::reserve(extra())?["error"], "monitor_limit");
     let completed = directory
         .path()
         .join(format!("{:064x}", 0))
         .join("00000000-0000-0000-0000-000000000000");
     store::inspect(&completed)?;
+    let replacement = |owner| {
+        let mut request = extra();
+        request.metadata.owner = format!("{owner:064x}");
+        request
+            .acknowledged
+            .push("00000000-0000-0000-0000-000000000000".into());
+        request
+    };
+    assert_eq!(store::reserve(replacement(1))?["error"], "monitor_limit");
+    let lease = store::Journal::open(&completed)?;
+    assert_eq!(store::reserve(replacement(0))?["error"], "monitor_limit");
+    drop(lease);
     assert_eq!(store::prune(directory.path(), 2)?, 1);
-    assert!(store::reserve(extra()).is_ok());
+    assert_eq!(store::reserve(extra())?["kind"], "reserved");
     Ok(())
 }

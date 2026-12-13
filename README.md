@@ -72,6 +72,11 @@ completions wake the owning session automatically—no polling required. Use
 `status`, `read`, `events`, `cancel`, `forget`, and `prune` to inspect or clean
 up jobs.
 
+The monitor retains up to 32 jobs per session and 128 across sessions. At either
+limit, a new run removes the oldest completed job in the same session whose
+events Pi has acknowledged, including its log. If no such job is available, the
+run returns `monitor_limit` without starting the command.
+
 ### Browser (CDP)
 
 ```javascript

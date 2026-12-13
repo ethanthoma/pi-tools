@@ -47,10 +47,7 @@ fn serve() -> io::Result<()> {
                             match envelope.request {
                                 Control::Run(request) => serde_json::to_value(supervise(request)?)
                                     .map_err(io::Error::other),
-                                Control::Reserve(request) => Ok(serde_json::json!({
-                                    "kind": "reserved",
-                                    "directory": store::reserve(request)?
-                                })),
+                                Control::Reserve(request) => store::reserve(request),
                                 Control::Inspect { directory } => {
                                     serde_json::to_value(store::inspect(&directory)?)
                                         .map_err(io::Error::other)
@@ -157,9 +154,7 @@ fn start() -> io::Result<()> {
             // this lifetime. Reloads and controller crashes cannot kill the job.
             publish(&supervise(request)?)
         }
-        Control::Reserve(request) => {
-            publish(&serde_json::json!({"kind": "reserved", "directory": store::reserve(request)?}))
-        }
+        Control::Reserve(request) => publish(&store::reserve(request)?),
         Control::Inspect { directory } => publish(&store::inspect(&directory)?),
         Control::Prune { root, before_ms } => publish(
             &serde_json::json!({"kind": "pruned", "count": store::prune(&root, before_ms)?}),

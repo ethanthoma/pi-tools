@@ -325,6 +325,15 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 			).error,
 			"unknown_monitor",
 		);
+		const invalid_status = await current.monitor({
+			operation: "status",
+			max_bytes: 80,
+		});
+		assert.equal(invalid_status.error, "invalid_request");
+		assert.match(
+			invalid_status.message,
+			/max_bytes.*operation, id, offset, limit/,
+		);
 		await current.monitor({ operation: "forget", id: fast.id });
 		await assert.rejects(access(fast.log_path), { code: "ENOENT" });
 
@@ -715,6 +724,35 @@ setInterval(()=>{},1000);
 		assert.equal(
 			(await current.monitor({ operation: "status" })).jobs.length,
 			0,
+		);
+
+		const pressure = await open(SessionManager.inMemory(), {}, () => false);
+		const unread = await pressure.monitor({
+			operation: "run",
+			command: "sleep 0.1; exit 7",
+			yield_ms: 0,
+		});
+		await until(async () => {
+			const page = await pressure.monitor({
+				operation: "events",
+				id: unread.id,
+			});
+			return page.running === false;
+		}, "completed failure awaiting delivery");
+		const run = () => pressure.monitor({ operation: "run", command: "true" });
+		const oldest = await run();
+		for (let i = 0; i < 30; i++) assert.equal((await run()).exit_code, 0);
+		await access(oldest.log_path);
+		assert.equal((await run()).exit_code, 0);
+		await assert.rejects(access(oldest.log_path), { code: "ENOENT" });
+		assert.equal(
+			(await pressure.monitor({ operation: "status", id: oldest.id })).error,
+			"unknown_monitor",
+		);
+		assert.equal(
+			(await pressure.monitor({ operation: "status", id: unread.id }))
+				.exit_code,
+			7,
 		);
 	} finally {
 		if (current) {

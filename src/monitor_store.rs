@@ -1,5 +1,7 @@
 use crate::types::{Completion, Event, EventKind, Metadata, Outcome};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -13,6 +15,8 @@ pub const JOURNAL_BYTES_MAX: u64 = 1024 * 1024;
 pub struct Reservation {
     pub root: PathBuf,
     pub metadata: Metadata,
+    #[serde(default)]
+    pub acknowledged: Vec<String>,
 }
 
 pub fn private_file(path: &Path) -> io::Result<File> {
@@ -63,7 +67,7 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
-pub fn reserve(request: Reservation) -> io::Result<PathBuf> {
+pub fn reserve(request: Reservation) -> io::Result<serde_json::Value> {
     let metadata = &request.metadata;
     if metadata.format_version != 1
         || metadata.owner.len() != 64
@@ -82,7 +86,7 @@ pub fn reserve(request: Reservation) -> io::Result<PathBuf> {
     let registry = private_file(&request.root.join("registry.lock"))?;
     registry.lock()?;
     let mut count = 0;
-    let mut owner_count = 0;
+    let mut owned = HashSet::new();
     for owner in fs::read_dir(&request.root)? {
         let owner = owner?;
         if !owner.file_type()?.is_dir() || owner.file_name().len() != 64 {
@@ -90,35 +94,43 @@ pub fn reserve(request: Reservation) -> io::Result<PathBuf> {
         }
         for job in fs::read_dir(owner.path())? {
             let job = job?;
-            if job.file_type()?.is_dir() && job.path().join("metadata.json").exists() {
+            if job.file_type()?.is_dir() && job.path().join("metadata.json").try_exists()? {
                 count += 1;
                 if owner.file_name() == metadata.owner.as_str() {
-                    owner_count += 1;
-                }
-                if count >= 128 || owner_count >= 32 {
-                    return Err(io::Error::other(
-                        "monitor_limit: forget retained jobs or prune old completed artifacts",
-                    ));
+                    owned.insert(job.file_name());
                 }
             }
         }
     }
-    let path = request.root.join(&metadata.owner).join(&metadata.id);
-    directory(
-        path.parent()
-            .ok_or_else(|| io::Error::other("Missing owner directory"))?,
-    )?;
+    let owner = request.root.join(&metadata.owner);
+    let path = owner.join(&metadata.id);
+    if path.try_exists()? {
+        return Err(io::Error::other("Monitor id already exists"));
+    }
+    // Recheck the controller's oldest-first shortlist under the registry lock.
+    let mut evicted = None;
+    if count >= 128 || owned.len() >= 32 {
+        for id in &request.acknowledged {
+            if owned.contains(OsStr::new(id)) && remove_completed(&owner.join(id))? {
+                evicted = Some(id);
+                break;
+            }
+        }
+        if evicted.is_none() {
+            return Ok(serde_json::json!({
+                "kind": "error", "error": "monitor_limit",
+                "message": "No acknowledged completion can be reclaimed. Forget a completed job or prune old artifacts."
+            }));
+        }
+    }
+    directory(&owner)?;
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     if let Err(error) = atomic_json(&path.join("metadata.json"), metadata) {
         fs::remove_dir(&path)?;
         return Err(error);
     }
-    File::open(
-        path.parent()
-            .ok_or_else(|| io::Error::other("Missing owner directory"))?,
-    )?
-    .sync_all()?;
-    Ok(path)
+    File::open(owner)?.sync_all()?;
+    Ok(serde_json::json!({"kind": "reserved", "directory": path, "evicted": evicted}))
 }
 
 pub struct Journal {
@@ -290,6 +302,21 @@ pub fn forget(root: &Path, path: &Path) -> io::Result<()> {
     fs::remove_dir_all(path)
 }
 
+fn remove_completed(path: &Path) -> io::Result<bool> {
+    if !path.join("completion.json").try_exists()? {
+        return Ok(false);
+    }
+    let lease = private_file(&path.join("supervisor.lock"))?;
+    match lease.try_lock() {
+        Ok(()) => {
+            fs::remove_dir_all(path)?;
+            Ok(true)
+        }
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
 pub fn prune(root: &Path, before_ms: u64) -> io::Result<u32> {
     let registry = private_file(&root.join("registry.lock"))?;
     registry.lock()?;
@@ -305,17 +332,8 @@ pub fn prune(root: &Path, before_ms: u64) -> io::Result<u32> {
                 continue;
             }
             let metadata: Metadata = read_json(&job.path().join("metadata.json"))?;
-            if metadata.created_ms >= before_ms {
-                continue;
-            }
-            let lease = private_file(&job.path().join("supervisor.lock"))?;
-            match lease.try_lock() {
-                Ok(()) => {
-                    fs::remove_dir_all(job.path())?;
-                    removed += 1;
-                }
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Error(error)) => return Err(error),
+            if metadata.created_ms < before_ms && remove_completed(&job.path())? {
+                removed += 1;
             }
         }
     }

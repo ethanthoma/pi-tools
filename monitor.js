@@ -119,7 +119,7 @@ const metadata_schema = Type.Object(
 	},
 	object_options,
 );
-const request_schema = Type.Union([
+const request_schemas = [
 	Type.Object(
 		{
 			operation: Type.Literal("run"),
@@ -176,7 +176,7 @@ const request_schema = Type.Union([
 		},
 		object_options,
 	),
-]);
+];
 const summary_schema = Type.Object(
 	{
 		...Type.Partial(completion_schema).properties,
@@ -857,6 +857,26 @@ export default function register_monitor(pi) {
 		for (const event of job.events)
 			queued.delete(`${job.metadata.id}:${event.sequence}`);
 	}
+	function oldest_first() {
+		return [...jobs.values()].sort(
+			(left, right) =>
+				left.metadata.created_ms - right.metadata.created_ms ||
+				left.metadata.id.localeCompare(right.metadata.id),
+		);
+	}
+	/** @param {MonitorJob} job */
+	function reclaimable(job) {
+		// A foreground receipt is provisional until its enclosing tool succeeds.
+		return (
+			job.completion &&
+			!job.foreground &&
+			!job.fault &&
+			!foreground_receipts.some((receipt) => receipt.id === job.metadata.id) &&
+			job.events.every(
+				(event) => event.kind === "started" || job.consumed.has(event.sequence),
+			)
+		);
+	}
 	/** @param {any} request @param {import('@earendil-works/pi-coding-agent').ExtensionContext} ctx @param {AbortSignal | undefined} signal @param {string} call_id */
 	async function execute(request, ctx, signal, call_id) {
 		await initialize(ctx);
@@ -895,7 +915,11 @@ export default function register_monitor(pi) {
 				operation: "reserve",
 				root: state_root,
 				metadata,
+				acknowledged: oldest_first()
+					.filter(reclaimable)
+					.map((job) => job.metadata.id),
 			});
+			if (reservation?.kind === "error") return reservation;
 			if (
 				!reservation ||
 				typeof reservation !== "object" ||
@@ -903,6 +927,8 @@ export default function register_monitor(pi) {
 				typeof reservation.directory !== "string"
 			)
 				throw new Error("Invalid supervisor reservation");
+			const evicted = jobs.get(reservation.evicted);
+			if (evicted) retire(evicted);
 			const job = attach(metadata, reservation.directory, true);
 			let grace_timer;
 			const abort = () => {
@@ -982,11 +1008,7 @@ export default function register_monitor(pi) {
 			return result;
 		}
 		if (request.operation === "status" && !request.id) {
-			const all = [...jobs.values()].sort(
-				(left, right) =>
-					left.metadata.created_ms - right.metadata.created_ms ||
-					left.metadata.id.localeCompare(right.metadata.id),
-			);
+			const all = oldest_first();
 			const offset = request.offset ?? 0;
 			const page = all.slice(offset, offset + (request.limit ?? 8));
 			await Promise.all(page.map((job) => refresh(job)));
@@ -1086,7 +1108,7 @@ export default function register_monitor(pi) {
 		outputSchema: output_schema,
 		label: "Monitor",
 		description:
-			"Run one command invocation with literal/regex readiness and failure conditions, durable IDs/logs and event-driven follow-up wakeups. Ready/failure/reset transitions and completion wake this session without model polling. Default grace 1000ms, yield_ms:0 hands off immediately. Literal conditions match streaming output, regex conditions match complete lines (64 KiB max) or EOF. reset rearms a condition. Reloads, session switches and Pi restarts preserve running jobs until cancellation, timeout or quotas. Resume the original session to recover notifications. No PTY/stdin. status/read/events are recovery tools, not a waiting loop. forget removes a completed job, prune explicitly removes old completed artifacts across sessions.",
+			"Run one command invocation with literal/regex readiness and failure conditions, durable IDs/logs and event-driven follow-up wakeups. Ready/failure/reset transitions and completion wake this session without model polling. Default grace 1000ms, yield_ms:0 hands off immediately. Literal conditions match streaming output, regex conditions match complete lines (64 KiB max) or EOF. reset rearms a condition. Reloads, session switches and Pi restarts preserve running jobs until cancellation, timeout or quotas. Resume the original session to recover notifications. No PTY/stdin. status/read/events are recovery tools, not a waiting loop. Supply only fields for the selected operation. At capacity, run replaces this session’s oldest fully acknowledged completion. forget removes one completed job and prune removes old completions across sessions.",
 		promptSnippet:
 			"Run long builds, tests, servers, or remote SSH/pueue jobs without blocking bash",
 		promptGuidelines: [
@@ -1096,9 +1118,7 @@ export default function register_monitor(pi) {
 		parameters: Type.Object(
 			{
 				operation: Type.Union(
-					["run", "status", "read", "events", "cancel", "forget", "prune"].map(
-						(operation) => Type.Literal(operation),
-					),
+					request_schemas.map((schema) => schema.properties.operation),
 				),
 				command: Type.Optional(Type.String({ minLength: 1, maxLength: 8192 })),
 				cwd: Type.Optional(Type.String()),
@@ -1120,8 +1140,22 @@ export default function register_monitor(pi) {
 			object_options,
 		),
 		async execute(call_id, parameters, signal, _on_update, ctx) {
-			if (!Value.Check(request_schema, parameters)) {
-				const first = Value.Errors(request_schema, parameters)[0];
+			const schema = request_schemas.find(
+				(candidate) =>
+					candidate.properties.operation.const === parameters?.operation,
+			);
+			if (!schema) {
+				return response(
+					{
+						kind: "error",
+						error: "invalid_request",
+						message: "Unknown monitor operation",
+					},
+					true,
+				);
+			}
+			if (!Value.Check(schema, parameters)) {
+				const first = Value.Errors(schema, parameters)[0];
 				const field = first?.instancePath?.replace(/^\//, "") || "request";
 				const detail = !first
 					? "Use only the fields and bounds accepted by the selected monitor operation"
@@ -1132,7 +1166,10 @@ export default function register_monitor(pi) {
 					{
 						kind: "error",
 						error: "invalid_request",
-						message: detail,
+						message:
+							detail +
+							". Allowed fields: " +
+							Object.keys(schema.properties).join(", "),
 					},
 					true,
 				);
