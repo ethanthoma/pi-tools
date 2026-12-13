@@ -1,17 +1,13 @@
 name: publish
-
 on:
   push:
     tags:
       - "v*"
-
 permissions:
   contents: read
-
 concurrency:
   group: npm-publish
   cancel-in-progress: false
-
 jobs:
   publish:
     runs-on: ubuntu-latest
