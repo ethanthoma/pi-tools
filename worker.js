@@ -1,5 +1,4 @@
 import { spawn } from "node:child_process";
-import { Socket } from "node:net";
 
 /**
  * Persistent NDJSON-over-stdio worker client.
@@ -44,12 +43,12 @@ export class Worker {
 		if (active) {
 			child.ref();
 			for (const stream of [child.stdin, child.stdout, child.stderr]) {
-				if (stream instanceof Socket) stream.ref();
+				/** @type {any} */ (stream)?.ref?.();
 			}
 		} else {
 			child.unref();
 			for (const stream of [child.stdin, child.stdout, child.stderr]) {
-				if (stream instanceof Socket) stream.unref();
+				/** @type {any} */ (stream)?.unref?.();
 			}
 		}
 	}

@@ -28,7 +28,6 @@
 	},
 	"scripts": {
 		"build": "cargo build --release --locked",
-		"postinstall": "cargo build --release --locked",
 		"check": "node --check index.js && node --check monitor.js && node --check browser.js && node --check worker.js"
 	},
 	"description": "Fast native Rust file, discovery, monitor, and CDP browser tools for the Pi coding agent.",
