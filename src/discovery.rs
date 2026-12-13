@@ -205,6 +205,9 @@ struct Entry {
 
 struct Inventory {
     root: PathBuf,
+    /// Hot contiguous relative paths for cache-friendly fuzzy/glob ranking in `find`.
+    relatives: Vec<String>,
+    /// Cold file paths and metadata used only for final output and `search`.
     files: Vec<Entry>,
     fingerprint: String,
 }
@@ -380,8 +383,10 @@ fn inventory(scope: &Scope, identity: &[u8]) -> Result<Inventory> {
             digest.update(value.to_le_bytes());
         }
     }
+    let relatives: Vec<String> = files.iter().map(|entry| entry.relative.clone()).collect();
     Ok(Inventory {
         root,
+        relatives,
         files,
         fingerprint: format!("{:x}", digest.finalize()),
     })
@@ -428,11 +433,7 @@ pub(crate) fn find(request: FindRequest) -> Result<FindPage> {
         FindMode::Fuzzy => None,
     };
     let inventory = inventory(&request.scope, &identity)?;
-    let names: Vec<_> = inventory
-        .files
-        .iter()
-        .map(|entry| entry.relative.as_str())
-        .collect();
+    let names: Vec<&str> = inventory.relatives.iter().map(String::as_str).collect();
     let candidates: Vec<(usize, u16)> = match &query_glob {
         Some(glob) => names
             .iter()
@@ -455,7 +456,7 @@ pub(crate) fn find(request: FindRequest) -> Result<FindPage> {
     let mut ranked: Vec<_> = candidates
         .into_iter()
         .map(|(index, score)| {
-            let lower = inventory.files[index].relative.to_lowercase();
+            let lower = inventory.relatives[index].to_lowercase();
             let kind = if query_glob.is_some() {
                 PathMatchKind::Glob
             } else if lower == query_lower {
