@@ -24,11 +24,13 @@ coding agent, backed by persistent NDJSON workers:
 
 ### npm
 
-Requires Rust (`cargo`) on `PATH` for the `postinstall` build:
-
 ```sh
 pi install npm:@ethanthoma/pi-tools
 ```
+
+The npm package compiles its worker binaries locally with Cargo. Install a
+current Rust toolchain and a C compiler first. If your npm policy blocks install
+scripts, run `npm run build` in the installed package directory, then reload Pi.
 
 ### Nix flake
 

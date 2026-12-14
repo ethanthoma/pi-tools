@@ -1,6 +1,6 @@
 {
 	"name": "@ethanthoma/pi-tools",
-	"version": "0.1.17",
+	"version": "0.1.18",
 	"license": "(MIT OR Apache-2.0)",
 	"type": "module",
 	"files": [
@@ -27,7 +27,8 @@
 		"access": "public"
 	},
 	"scripts": {
-		"build": "cargo build --release --locked",
+		"build": "cargo build --release --locked --target-dir target",
+		"postinstall": "npm run build",
 		"check": "node --check index.js && node --check monitor.js && node --check browser.js && node --check worker.js"
 	},
 	"description": "Fast native Rust file, discovery, monitor, and CDP browser tools for the Pi coding agent.",
