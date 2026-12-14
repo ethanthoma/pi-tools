@@ -392,12 +392,19 @@ fn registry_retention_and_global_running_limits_are_shared_across_sessions() -> 
     }
     let mut extra = reservation(root, 4, 128);
     let first = reservation(root, 0, 0).metadata;
-    store::inspect(&root.join(first.owner).join(&first.id))?;
+    let path = root.join(&first.owner).join(&first.id);
+    store::inspect(&path)?;
     extra.acknowledged.push(first.id);
     let blocked = store::reserve(extra)?;
     assert_eq!(blocked["error"], "monitor_limit");
-    let removed = store::prune(root, 2)?;
-    assert_eq!(removed, 1);
+    std::fs::write(path.join("delivered"), b"")?;
+    let lease = store::private_file(&root.join(first.owner).join("owner.lock"))?;
+    lease.lock()?;
+    assert_eq!(
+        store::reserve(reservation(root, 4, 128))?["error"],
+        "monitor_limit"
+    );
+    drop(lease);
     let resumed = store::reserve(reservation(root, 4, 128))?;
     assert_eq!(resumed["kind"], "reserved");
     Ok(())

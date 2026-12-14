@@ -190,6 +190,28 @@ function tool_result(data, numbered = true) {
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function register(pi) {
+	pi.on("tool_result", (event) => {
+		if (event.toolName !== "codemode" || event.isError) return;
+		const calls = /** @type {{calls?: {name:string,status:string}[]}} */ (
+			event.details
+		)?.calls;
+		if (!Array.isArray(calls)) return;
+		const failures = calls.filter((call) => call.status === "error");
+		if (!failures.length) return;
+		const names = failures
+			.slice(0, 8)
+			.map((call) => call.name)
+			.join(", ");
+		return {
+			content: [
+				...event.content,
+				{
+					type: "text",
+					text: `Child operations reporting errors: ${failures.length}/${calls.length} (${names}). Check results before assuming success.`,
+				},
+			],
+		};
+	});
 	pi.registerTool({
 		name: "find",
 		label: "Find",

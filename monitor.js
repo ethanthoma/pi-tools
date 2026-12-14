@@ -122,6 +122,14 @@ const metadata_schema = Type.Object(
 const request_schemas = [
 	Type.Object(
 		{
+			operation: Type.Literal("list"),
+			offset: Type.Optional(Type.Integer({ minimum: 0 })),
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 16 })),
+		},
+		object_options,
+	),
+	Type.Object(
+		{
 			operation: Type.Literal("run"),
 			command: Type.String({ minLength: 1, maxLength: 8192 }),
 			cwd: Type.Optional(Type.String()),
@@ -220,6 +228,16 @@ const output_schema = Type.Union([
 	snapshot_schema,
 	Type.Object(
 		{
+			capacity: Type.Object(
+				{
+					retained: Type.Integer(),
+					limit: Type.Integer(),
+					log_bytes: Type.Integer(),
+					log_budget: Type.Integer(),
+					session_limit: Type.Integer(),
+				},
+				object_options,
+			),
 			kind: Type.Literal("jobs"),
 			jobs: Type.Array(summary_schema, { maxItems: 16 }),
 			next_offset: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()]),
@@ -415,7 +433,27 @@ export default function register_monitor(pi) {
 	let flushing;
 	/** @type {Set<Promise<any>>} */
 	const inflight = new Set();
-	/** @param {unknown} error */
+	const marked = new WeakSet();
+	/** @param {Map<string, Set<number>>} seen */
+	async function mark_delivered(seen) {
+		for (const job of jobs.values()) {
+			if (
+				marked.has(job) ||
+				!reclaimable(job) ||
+				job.events.at(-1)?.kind !== "completed"
+			)
+				continue;
+			if (
+				!job.events.every(
+					(e) =>
+						e.kind === "started" || seen.get(job.metadata.id)?.has(e.sequence),
+				)
+			)
+				continue;
+			await fs.writeFile(join(job.directory, "delivered"), "", { mode: 0o600 });
+			marked.add(job);
+		}
+	}
 	let last_report_msg = "";
 	let last_report_ms = 0;
 	let reconciling = false;
@@ -824,6 +862,7 @@ export default function register_monitor(pi) {
 						acknowledge(job, sequence);
 					await refresh(job, true).catch(report);
 				}
+				await mark_delivered(seen);
 				timer = setInterval(() => {
 					if (lifecycle !== "open" || reconciling) return;
 					reconciling = true;
@@ -840,6 +879,7 @@ export default function register_monitor(pi) {
 								for (const job of jobs.values())
 									for (const sequence of seen.get(job.metadata.id) ?? [])
 										acknowledge(job, sequence);
+								void mark_delivered(seen).catch(report);
 								for (const [key, since] of queued)
 									if (Date.now() - since > 5000) queued.delete(key);
 							}
@@ -1030,12 +1070,16 @@ export default function register_monitor(pi) {
 			}
 			return result;
 		}
-		if (request.operation === "status" && !request.id) {
+		if (
+			(request.operation === "status" || request.operation === "list") &&
+			!request.id
+		) {
 			const all = oldest_first();
 			const offset = request.offset ?? 0;
 			const page = all.slice(offset, offset + (request.limit ?? 8));
 			await Promise.all(page.map((job) => refresh(job)));
 			return {
+				capacity: await core({ operation: "capacity", root: state_root }),
 				kind: "jobs",
 				jobs: page.filter((job) => !job.retired).map(summary),
 				next_offset:
@@ -1115,7 +1159,7 @@ export default function register_monitor(pi) {
 		outputSchema: output_schema,
 		label: "Monitor",
 		description:
-			"Run one command invocation with literal/regex readiness and failure conditions, durable IDs/logs and event-driven follow-up wakeups. Ready/failure/reset transitions and completion wake this session without model polling. Default grace 1000ms, yield_ms:0 hands off immediately. Literal conditions match streaming output, regex conditions match complete lines (64 KiB max) or EOF. reset rearms a condition. Reloads, session switches and Pi restarts preserve running jobs until cancellation, timeout or quotas. Resume the original session to recover notifications. No PTY/stdin. status/read/events are recovery tools, not a waiting loop. Supply only fields for the selected operation. At capacity, run replaces this session’s oldest fully acknowledged completion. forget removes one completed job and prune removes old completions across sessions.",
+			"Run one command invocation with literal/regex readiness and failure conditions, durable IDs/logs and event-driven follow-up wakeups. Ready/failure/reset transitions and completion wake this session without model polling. Default grace 1000ms, yield_ms:0 hands off immediately. Literal conditions match streaming output, regex conditions match complete lines (64 KiB max) or EOF. reset rearms a condition. Reloads, session switches and Pi restarts preserve running jobs until cancellation, timeout or quotas. Resume the original session to recover notifications. No PTY/stdin. status/read/events are recovery tools, not a waiting loop. Supply only fields for the selected operation. Use list for jobs and capacity. At capacity, acknowledged completions of idle sessions can be reclaimed. forget removes one completed job and prune removes old completions across sessions.",
 		promptSnippet:
 			"Run long builds, tests, servers, or remote SSH/pueue jobs without blocking bash",
 		promptGuidelines: [
@@ -1126,6 +1170,18 @@ export default function register_monitor(pi) {
 			{
 				operation: Type.Union(
 					request_schemas.map((schema) => schema.properties.operation),
+					{
+						description: request_schemas
+							.map((schema) =>
+								Object.keys(schema.properties)
+									.join(", ")
+									.replace(
+										"operation",
+										schema.properties.operation.const + ":",
+									),
+							)
+							.join(" | "),
+					},
 				),
 				command: Type.Optional(Type.String({ minLength: 1, maxLength: 8192 })),
 				cwd: Type.Optional(Type.String()),

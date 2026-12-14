@@ -299,6 +299,10 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 			"Readiness must return before command completion",
 		);
 		assert.equal(ready.conditions[0].active, true);
+		const listing = await current.monitor({ operation: "list" });
+		assert.equal(listing.capacity.limit, 128);
+		assert.ok(listing.capacity.retained >= 1);
+		assert.equal(listing.kind, "jobs");
 		assert.equal(ready.events[0].kind, "ready");
 		await current.monitor({ operation: "cancel", id: ready.id });
 		assert.equal(

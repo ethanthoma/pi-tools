@@ -564,7 +564,28 @@ fn edit_file(path: &Path, expected_revision: &str, changes: &[Change]) -> Result
     if original.revision != expected_revision {
         return Err(Failure {
             error: "stale_revision",
-            message: "File changed since your read. Read it again before editing.".to_owned(),
+            message: {
+                let line = match changes.first() {
+                    Some(Change::Replace { start_line, .. }) => *start_line,
+                    Some(Change::InsertBefore { line, .. }) => *line,
+                    None => 1,
+                };
+                let start = line.saturating_sub(2) as usize;
+                let excerpt = original
+                    .content
+                    .lines()
+                    .enumerate()
+                    .skip(start)
+                    .take(3)
+                    .map(|(i, text)| {
+                        format!("{} | {}", i + 1, text.chars().take(160).collect::<String>())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "File changed since your read. Read it again before editing. Current context near line {line}:\n{excerpt}"
+                )
+            },
             current_revision: Some(original.revision),
         });
     }

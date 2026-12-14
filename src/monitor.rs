@@ -47,6 +47,7 @@ fn serve() -> io::Result<()> {
                             match serde_json::from_value::<Control>(envelope.request)? {
                                 Control::Run(request) => serde_json::to_value(supervise(request)?)
                                     .map_err(io::Error::other),
+                                Control::Capacity { root } => store::capacity(&root),
                                 Control::Reserve(request) => store::reserve(request),
                                 Control::Inspect { directory } => {
                                     serde_json::to_value(store::inspect(&directory)?)
@@ -125,6 +126,7 @@ struct Request {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Control {
     Run(Request),
+    Capacity { root: PathBuf },
     Reserve(store::Reservation),
     Inspect { directory: PathBuf },
     Lease { path: PathBuf },
@@ -154,6 +156,7 @@ fn start() -> io::Result<()> {
             // this lifetime. Reloads and controller crashes cannot kill the job.
             publish(&supervise(request)?)
         }
+        Control::Capacity { root } => publish(&store::capacity(&root)?),
         Control::Reserve(request) => publish(&store::reserve(request)?),
         Control::Inspect { directory } => publish(&store::inspect(&directory)?),
         Control::Prune { root, before_ms } => publish(

@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 
 pub const EVENTS_MAX: usize = 256;
 pub const JOURNAL_BYTES_MAX: u64 = 1024 * 1024;
+const LOG_BUDGET: u64 = 256 * 1024 * 1024;
 const RETAINED_MAX: usize = 128;
 const RETAINED_PER_OWNER_MAX: usize = 32;
 
@@ -69,6 +70,58 @@ pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
     serde_json::from_slice(&bytes).map_err(io::Error::other)
 }
 
+struct Inventory {
+    retained: usize,
+    bytes: u64,
+    owned: HashSet<std::ffi::OsString>,
+    candidates: Vec<(std::time::SystemTime, std::path::PathBuf, u64)>,
+}
+
+// Callers hold registry.lock throughout the scan and any subsequent eviction.
+fn inventory(root: &Path, current: &str) -> io::Result<Inventory> {
+    let mut owned = HashSet::new();
+    let mut candidates = Vec::new();
+    let mut retained = 0;
+    let mut bytes = 0_u64;
+    for owner in fs::read_dir(root)? {
+        let owner = owner?;
+        if owner.file_name().len() != 64 || !owner.file_type()?.is_dir() {
+            continue;
+        }
+        for job in fs::read_dir(owner.path())? {
+            let job = job?;
+            if job.file_type()?.is_dir() && job.path().join("metadata.json").try_exists()? {
+                retained += 1;
+                let path = job.path();
+                let size = log_size(&path.join("output.log"))?;
+                bytes = bytes.saturating_add(size);
+                if owner.file_name() == current {
+                    owned.insert(job.file_name());
+                } else if !current.is_empty() && path.join("delivered").is_file() {
+                    candidates.push((job.metadata()?.modified()?, path, size));
+                }
+            }
+        }
+    }
+    Ok(Inventory {
+        retained,
+        bytes,
+        owned,
+        candidates,
+    })
+}
+
+pub fn capacity(root: &Path) -> io::Result<serde_json::Value> {
+    let registry = private_file(&root.join("registry.lock"))?;
+    registry.lock()?;
+    let Inventory {
+        retained, bytes, ..
+    } = inventory(root, "")?;
+    Ok(
+        serde_json::json!({"retained":retained,"limit":RETAINED_MAX,"log_bytes":bytes,"log_budget":LOG_BUDGET,"session_limit":RETAINED_PER_OWNER_MAX}),
+    )
+}
+
 pub fn reserve(request: Reservation) -> io::Result<serde_json::Value> {
     let metadata = &request.metadata;
     if metadata.format_version != 1
@@ -87,33 +140,41 @@ pub fn reserve(request: Reservation) -> io::Result<serde_json::Value> {
     directory(&request.root)?;
     let registry = private_file(&request.root.join("registry.lock"))?;
     registry.lock()?;
-    let mut count = 0;
-    let mut owned = HashSet::new();
-    for owner in fs::read_dir(&request.root)? {
-        let owner = owner?;
-        if !owner.file_type()?.is_dir() || owner.file_name().len() != 64 {
-            continue;
-        }
-        for job in fs::read_dir(owner.path())? {
-            let job = job?;
-            if job.file_type()?.is_dir() && job.path().join("metadata.json").try_exists()? {
-                count += 1;
-                if owner.file_name() == metadata.owner.as_str() {
-                    owned.insert(job.file_name());
-                }
-            }
-        }
-    }
+    let Inventory {
+        retained: mut count,
+        mut bytes,
+        owned,
+        mut candidates,
+    } = inventory(&request.root, &metadata.owner)?;
     let owner = request.root.join(&metadata.owner);
     let path = owner.join(&metadata.id);
     if path.try_exists()? {
         return Err(io::Error::other("Monitor id already exists"));
     }
-    // Recheck the controller's oldest-first shortlist under the registry lock.
+    // Never wait for a controller's lease while holding the registry lock.
+    candidates.sort_unstable();
+    for (_, path, size) in candidates {
+        if (count < RETAINED_MAX || owned.len() >= RETAINED_PER_OWNER_MAX) && bytes <= LOG_BUDGET {
+            break;
+        }
+        let Some(parent) = path.parent() else {
+            continue;
+        };
+        let lease = private_file(&parent.join("owner.lock"))?;
+        if lease.try_lock().is_ok() && remove_completed(&path)? {
+            count -= 1;
+            bytes = bytes.saturating_sub(size);
+        }
+    }
     let mut evicted = None;
-    if count >= RETAINED_MAX || owned.len() >= RETAINED_PER_OWNER_MAX {
+    if count >= RETAINED_MAX || owned.len() >= RETAINED_PER_OWNER_MAX || bytes > LOG_BUDGET {
         for id in &request.acknowledged {
-            if owned.contains(OsStr::new(id)) && remove_completed(&owner.join(id))? {
+            if !owned.contains(OsStr::new(id)) {
+                continue;
+            }
+            let candidate = owner.join(id);
+            let size = log_size(&candidate.join("output.log"))?;
+            if bytes.saturating_sub(size) <= LOG_BUDGET && remove_completed(&candidate)? {
                 evicted = Some(id);
                 break;
             }
@@ -121,12 +182,10 @@ pub fn reserve(request: Reservation) -> io::Result<serde_json::Value> {
         if evicted.is_none() {
             return Ok(serde_json::json!({
                 "kind": "error", "error": "monitor_limit",
-                "message": "No acknowledged completion can be reclaimed. Forget a completed job or prune old artifacts."
+                "message": format!("No acknowledged completion can be reclaimed. Retained {count}/{RETAINED_MAX} globally, {}/{RETAINED_PER_OWNER_MAX} here. Use status, then forget a completed job.",owned.len())
             }));
         }
     }
-    debug_assert!(count < RETAINED_MAX || evicted.is_some());
-    debug_assert!(owned.len() < RETAINED_PER_OWNER_MAX || evicted.is_some());
     directory(&owner)?;
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     if let Err(error) = atomic_json(&path.join("metadata.json"), metadata) {

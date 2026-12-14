@@ -276,11 +276,27 @@ fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
                 matches = find_matches(&lines, &hunk.old_lines, 0, true);
             }
         }
+        let context = |index: usize| {
+            let start = index.saturating_sub(1);
+            lines
+                .iter()
+                .enumerate()
+                .skip(start)
+                .take(3)
+                .map(|(i, line)| {
+                    format!("{} | {}", i + 1, line.chars().take(120).collect::<String>())
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         match matches.as_slice() {
             [] => {
                 let hint = closest_hunk_hint(&lines, &hunk.old_lines)
                     .map(|(line_no, dist)| {
-                        format!(" (closest match near line {line_no}, edit distance {dist})")
+                        format!(
+                            " (closest match near line {line_no}, edit distance {dist})\n{}",
+                            context(line_no.saturating_sub(1))
+                        )
                     })
                     .unwrap_or_default();
                 return Err(Failure::new(
@@ -304,10 +320,16 @@ fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
                 return Err(Failure::new(
                     "patch_ambiguous",
                     format!(
-                        "{}: hunk matched {} locations (lines {}); add a @@ anchor or more context",
+                        "{}: hunk matched {} locations (lines {}); add a @@ anchor or more context\n{}",
                         path.display(),
                         matches.len(),
-                        line_list
+                        line_list,
+                        matches
+                            .iter()
+                            .take(3)
+                            .map(|idx| context(*idx))
+                            .collect::<Vec<_>>()
+                            .join("\n...\n")
                     ),
                 ));
             }

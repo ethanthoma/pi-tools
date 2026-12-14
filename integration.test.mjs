@@ -160,6 +160,22 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 		const typed_error = await call("codemode", {
 			code: 'const r = await tools.read({path:"input.json",mode:"complete",max_bytes:1}); text(r);',
 		});
+		const result = await session.extensionRunner.emitToolResult({
+			type: "tool_result",
+			toolName: "codemode",
+			toolCallId: "test-codemode-7",
+			input: {},
+			isError: false,
+			...typed_error,
+		});
+		assert.ok(
+			result.content.some(
+				(item) =>
+					item.type === "text" &&
+					item.text.includes("Child operations reporting errors: 1/1"),
+			),
+			JSON.stringify(typed_error),
+		);
 		assert.ok(!typed_error.isError, JSON.stringify(typed_error));
 		assert.ok(
 			typed_error.content.some(
