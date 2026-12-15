@@ -127,6 +127,8 @@ pub struct Condition {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
+    #[serde(default)]
+    pub service: bool,
     pub format_version: u32,
     pub id: String,
     pub owner: String,

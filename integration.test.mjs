@@ -157,6 +157,53 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 			).length,
 			1,
 		);
+		const parentToolCallId = "timed-script";
+		const runner = session.extensionRunner;
+		await runner.emit({
+			type: "tool_execution_start",
+			toolName: "codemode",
+			toolCallId: parentToolCallId,
+			args: {},
+		});
+		const shell = {
+			type: "tool_call",
+			toolName: "bash",
+			toolCallId: "nested",
+			parentToolCallId,
+			input: { command: "true" },
+		};
+		await runner.emitToolCall(shell);
+		assert(shell.input.timeout > 0 && shell.input.timeout <= 15);
+		const blocked = await runner.emitToolCall({
+			...shell,
+			input: { command: "sleep 60", timeout: 60 },
+		});
+		assert.equal(blocked.block, true);
+		await runner.emit({
+			type: "tool_execution_end",
+			toolName: "codemode",
+			toolCallId: parentToolCallId,
+			isError: true,
+		});
+		const partial = await runner.emitToolResult({
+			type: "tool_result",
+			toolName: "codemode",
+			toolCallId: parentToolCallId,
+			input: {},
+			isError: true,
+			content: [],
+			details: {
+				calls: [
+					{ id: "a", name: "edit", status: "ok", args: '{"path":"saved.rs"}' },
+					{ id: "b", name: "bash", status: "cancelled" },
+				],
+			},
+		});
+		assert.equal(
+			partial.details.partial.completedFileCalls[0].path,
+			"saved.rs",
+		);
+		assert.equal(partial.details.partial.failed, 1);
 		const typed_error = await call("codemode", {
 			code: 'const r = await tools.read({path:"input.json",mode:"complete",max_bytes:1}); text(r);',
 		});

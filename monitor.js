@@ -1,10 +1,10 @@
 /**
  * @typedef {{ id: string, kind: "ready" | "failure", pattern: string, mode?: "literal" | "regex", stream?: "either" | "stdout" | "stderr", reset?: string }} MonitorCondition
- * @typedef {{ format_version?: number, id: string, owner: string, command_preview: string, created_ms: number, conditions: MonitorCondition[] }} MonitorMetadata
+ * @typedef {{ service?: boolean, format_version?: number, id: string, owner: string, command_preview: string, created_ms: number, conditions: MonitorCondition[] }} MonitorMetadata
  * @typedef {{ state: string, exit_code?: number | null, signal?: number | null, message?: string | null, elapsed_ms?: number, log_bytes: number, log_complete?: boolean }} MonitorCompletion
  * @typedef {{ sequence: number, kind: string, condition_id?: string | null, active?: boolean | null, stream?: string | null, log_offset: number, preview: string, preview_lossy: boolean, preview_truncated: boolean, completion?: MonitorCompletion | null }} MonitorEvent
  * @typedef {{ id: string, sequences: number[], call_id: string }} MonitorReceipt
- * @typedef {{ metadata: MonitorMetadata, directory: string, events: MonitorEvent[], completion?: MonitorCompletion, foreground: boolean, consumed: Set<number>, changed: Promise<void>, change: () => void, retired: boolean, watcher?: import("node:fs").FSWatcher, refresh?: Promise<void>, fault?: string }} MonitorJob
+ * @typedef {{ position?: number, metadata: MonitorMetadata, directory: string, events: MonitorEvent[], completion?: MonitorCompletion, foreground: boolean, consumed: Set<number>, changed: Promise<void>, change: () => void, retired: boolean, watcher?: import("node:fs").FSWatcher, refresh?: Promise<void>, fault?: string }} MonitorJob
  */
 
 import { spawn } from "node:child_process";
@@ -110,6 +110,7 @@ const event_schema = Type.Object(
 );
 const metadata_schema = Type.Object(
 	{
+		service: Type.Optional(Type.Boolean()),
 		format_version: Type.Literal(1),
 		id: id_schema,
 		owner: Type.String({ pattern: "^[0-9a-f]{64}$" }),
@@ -130,6 +131,11 @@ const request_schemas = [
 	),
 	Type.Object(
 		{
+			service: Type.Optional(
+				Type.Boolean({
+					description: "Use a dedicated server slot for a persistent service.",
+				}),
+			),
 			operation: Type.Literal("run"),
 			command: Type.String({ minLength: 1, maxLength: 8192 }),
 			cwd: Type.Optional(Type.String()),
@@ -187,11 +193,15 @@ const request_schemas = [
 ];
 const summary_schema = Type.Object(
 	{
+		service: Type.Boolean(),
+		queue_position: Type.Optional(Type.Integer({ minimum: 1 })),
+		queued_ms: Type.Optional(Type.Integer({ minimum: 0 })),
 		...Type.Partial(completion_schema).properties,
 		id: id_schema,
 		command_preview: Type.String(),
 		log_path: Type.String(),
 		state: Type.Union([
+			Type.Literal("queued"),
 			Type.Literal("starting"),
 			Type.Literal("running"),
 			Type.Literal("unavailable"),
@@ -224,12 +234,18 @@ const snapshot_schema = Type.Object(
 	},
 	object_options,
 );
+const pressure_schema = Type.Object(
+	{ running: Type.Integer(), queued: Type.Integer(), limit: Type.Integer() },
+	object_options,
+);
 const output_schema = Type.Union([
 	snapshot_schema,
 	Type.Object(
 		{
 			capacity: Type.Object(
 				{
+					commands: pressure_schema,
+					services: pressure_schema,
 					retained: Type.Integer(),
 					limit: Type.Integer(),
 					log_bytes: Type.Integer(),
@@ -593,6 +609,13 @@ export default function register_monitor(pi) {
 			id: job.metadata.id,
 			command_preview: job.metadata.command_preview,
 			log_path: join(job.directory, "output.log"),
+			service: !!job.metadata.service,
+			...(job.position && !job.completion && !job.events.length
+				? {
+						queue_position: job.position,
+						queued_ms: Math.max(0, Date.now() - job.metadata.created_ms),
+					}
+				: {}),
 			state:
 				job.completion?.state ??
 				(job.fault
@@ -601,7 +624,9 @@ export default function register_monitor(pi) {
 								(/** @type {MonitorEvent} */ event) => event.kind === "started",
 							)
 						? "running"
-						: "starting"),
+						: job.position
+							? "queued"
+							: "starting"),
 			...(job.fault && !job.completion ? { message: job.fault } : {}),
 			...job.completion,
 			conditions: states(job),
@@ -729,6 +754,26 @@ export default function register_monitor(pi) {
 			if (events.length < job.events.length || events.length > 258)
 				throw new Error("Invalid monitor journal length");
 			job.events = events;
+			if (!events.length) {
+				const path = join(
+					state_root,
+					"slots",
+					job.metadata.service ? "services" : "",
+					"queue.json",
+				);
+				try {
+					const queue = await bounded_json(path);
+					if (!Array.isArray(queue)) throw new Error("Invalid monitor queue");
+					job.position =
+						queue.findIndex(
+							(item) =>
+								item.id === job.metadata.id &&
+								item.owner === job.metadata.owner,
+						) + 1;
+				} catch (error) {
+					if (!missing(error)) throw error;
+				}
+			}
 			if (recover) job.fault = undefined;
 			job.completion = events.findLast(
 				(/** @type {MonitorEvent} */ event) => event.kind === "completed",
@@ -959,14 +1004,8 @@ export default function register_monitor(pi) {
 				throw new Error("monitor_aborted: command was not started");
 			if (Buffer.byteLength(request.command) > 8192)
 				throw new Error("invalid_request: command exceeds 8192 UTF-8 bytes");
-			if ([...jobs.values()].filter((job) => !job.completion).length >= 8) {
-				return {
-					kind: "error",
-					error: "monitor_limit",
-					message: "Eight commands are already running",
-				};
-			}
 			const metadata = {
+				service: request.service ?? false,
 				format_version: 1,
 				id: randomUUID(),
 				owner: owner ?? "",
@@ -981,6 +1020,7 @@ export default function register_monitor(pi) {
 				command: request.command,
 				cwd: resolve(ctx.cwd, request.cwd ?? "."),
 				log_path: join(directory, "output.log"),
+				service: metadata.service,
 				slots_dir: join(state_root, "slots"),
 				timeout_seconds: request.timeout_seconds ?? 600,
 				conditions: metadata.conditions,
@@ -1154,123 +1194,127 @@ export default function register_monitor(pi) {
 				return { kind: "forgotten", id: job.metadata.id };
 		}
 	}
-	pi.registerTool({
-		name: "monitor",
-		outputSchema: output_schema,
-		label: "Monitor",
-		description:
-			"Run one command invocation with literal/regex readiness and failure conditions, durable IDs/logs and event-driven follow-up wakeups. Ready/failure/reset transitions and completion wake this session without model polling. Default grace 1000ms, yield_ms:0 hands off immediately. Literal conditions match streaming output, regex conditions match complete lines (64 KiB max) or EOF. reset rearms a condition. Reloads, session switches and Pi restarts preserve running jobs until cancellation, timeout or quotas. Resume the original session to recover notifications. No PTY/stdin. status/read/events are recovery tools, not a waiting loop. Supply only fields for the selected operation. Use list for jobs and capacity. At capacity, acknowledged completions of idle sessions can be reclaimed. forget removes one completed job and prune removes old completions across sessions.",
-		promptSnippet:
-			"Run long builds, tests, servers, or remote SSH/pueue jobs without blocking bash",
-		promptGuidelines: [
-			"Use monitor (with yield_ms: 0) instead of bash for long-running commands (>15s) such as nix build, cargo/go test suites, dev servers, ssh/pueue wait, or training runs. Keeps multi-megabyte logs out of context.",
-			"Use monitor read with tail: true to inspect the end of a failed job's output instead of paginating from byte 0.",
-		],
-		parameters: Type.Object(
-			{
-				operation: Type.Union(
-					request_schemas.map((schema) => schema.properties.operation),
-					{
-						description: request_schemas
-							.map((schema) =>
-								Object.keys(schema.properties)
-									.join(", ")
-									.replace(
-										"operation",
-										schema.properties.operation.const + ":",
-									),
-							)
-							.join(" | "),
-					},
-				),
-				command: Type.Optional(Type.String({ minLength: 1, maxLength: 8192 })),
-				cwd: Type.Optional(Type.String()),
-				yield_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 10000 })),
-				timeout_seconds: Type.Optional(
-					Type.Integer({ minimum: 1, maximum: 86400 }),
-				),
-				conditions: Type.Optional(conditions_schema),
-				id: Type.Optional(id_schema),
-				tail: Type.Optional(Type.Boolean()),
-				offset: Type.Optional(Type.Integer({ minimum: 0 })),
-				max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 4096 })),
-				limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 16 })),
-				after_sequence: Type.Optional(Type.Integer({ minimum: 0 })),
-				older_than_days: Type.Optional(
-					Type.Integer({ minimum: 0, maximum: 3650 }),
-				),
-			},
-			object_options,
-		),
-		async execute(call_id, parameters, signal, _on_update, ctx) {
-			const schema = request_schemas.find(
-				(candidate) =>
-					candidate.properties.operation.const === parameters?.operation,
-			);
-			if (!schema) {
-				return response(
-					{
-						kind: "error",
-						error: "invalid_request",
-						message: "Unknown monitor operation",
-					},
-					true,
+	const controls = request_schemas.filter(
+		(schema) => schema.properties.operation.const !== "run",
+	);
+	for (const run of [true, false])
+		pi.registerTool({
+			name: run ? "monitor" : "monitor_control",
+			outputSchema: output_schema,
+			label: run ? "Monitor" : "Monitor control",
+			description: run
+				? "Run one command. At capacity it queues fairly across sessions. Use service:true for persistent servers. yield_ms:0 returns immediately. Literal conditions match streaming output, regex matches complete lines. Readiness, failure, reset and completion wake this session without polling. No PTY/stdin. Jobs survive reloads and session switches."
+				: "Inspect and manage retained monitor jobs in this session. List shows capacity. Cancel stops queued or running jobs. Forget deletes a completed job. Prune deletes old completions across sessions. Supply only fields for the selected operation.",
+			promptSnippet: run
+				? "Run long commands and receive event notifications"
+				: "Inspect or cancel queued and running jobs",
+			promptGuidelines: run
+				? [
+						"Use monitor with operation: run and yield_ms: 0 instead of blocking bash for builds, tests, servers, training, SSH or pueue waits. Do not poll or sleep in codemode.",
+					]
+				: [
+						"Use monitor_control read with tail: true for failed jobs. Status and events are recovery tools, not a waiting loop.",
+					],
+			parameters: run
+				? request_schemas[1]
+				: Type.Object(
+						{
+							operation: Type.Union(
+								controls.map((schema) => schema.properties.operation),
+								{
+									description: controls
+										.map((schema) =>
+											[
+												schema.properties.operation.const,
+												Object.keys(schema.properties).slice(1).join(", "),
+											].join(": "),
+										)
+										.join(" | "),
+								},
+							),
+							id: Type.Optional(id_schema),
+							tail: Type.Optional(Type.Boolean()),
+							offset: Type.Optional(Type.Integer({ minimum: 0 })),
+							max_bytes: Type.Optional(
+								Type.Integer({ minimum: 1, maximum: 4096 }),
+							),
+							limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 16 })),
+							after_sequence: Type.Optional(Type.Integer({ minimum: 0 })),
+							older_than_days: Type.Optional(
+								Type.Integer({ minimum: 0, maximum: 3650 }),
+							),
+						},
+						object_options,
+					),
+			async execute(call_id, parameters, signal, _on_update, ctx) {
+				const schema = (run ? [request_schemas[1]] : controls).find(
+					(candidate) =>
+						candidate.properties.operation.const === parameters?.operation,
 				);
-			}
-			if (!Value.Check(schema, parameters)) {
-				const first = Value.Errors(schema, parameters)[0];
-				const field = first?.instancePath?.replace(/^\//, "") || "request";
-				const detail = !first
-					? "Use only the fields and bounds accepted by the selected monitor operation"
-					: first.message === "schema is false"
-						? `Field '${field}' is not allowed for operation '${/** @type {any} */ (parameters)?.operation ?? "unknown"}'`
-						: `${field}: ${first.message}`;
-				return response(
-					{
-						kind: "error",
-						error: "invalid_request",
-						message:
-							detail +
-							". Allowed fields: " +
-							Object.keys(schema.properties).join(", "),
-					},
-					true,
-				);
-			}
-			const operation = execute(parameters, ctx, signal, call_id);
-			inflight.add(operation);
-			let result;
-			try {
-				result = await operation;
-				return response(
-					result,
-					!!result &&
+				if (!schema) {
+					return response(
+						{
+							kind: "error",
+							error: "invalid_request",
+							message: "Unknown monitor operation",
+						},
+						true,
+					);
+				}
+				if (!Value.Check(schema, parameters)) {
+					const first = Value.Errors(schema, parameters)[0];
+					const field = first?.instancePath?.replace(/^\//, "") || "request";
+					const detail = !first
+						? "Use only the fields and bounds accepted by the selected monitor operation"
+						: first.message === "schema is false"
+							? `Field '${field}' is not allowed for operation '${/** @type {any} */ (parameters)?.operation ?? "unknown"}'`
+							: `${field}: ${first.message}`;
+					return response(
+						{
+							kind: "error",
+							error: "invalid_request",
+							message:
+								detail +
+								". Allowed fields: " +
+								Object.keys(schema.properties).join(", "),
+						},
+						true,
+					);
+				}
+				const operation = execute(parameters, ctx, signal, call_id);
+				inflight.add(operation);
+				let result;
+				try {
+					result = await operation;
+					return response(
+						result,
+						!!result &&
+							typeof result === "object" &&
+							"kind" in result &&
+							result.kind === "error",
+					);
+				} catch (error) {
+					const identity =
+						result &&
 						typeof result === "object" &&
-						"kind" in result &&
-						result.kind === "error",
-				);
-			} catch (error) {
-				const identity =
-					result &&
-					typeof result === "object" &&
-					"id" in result &&
-					Value.Check(id_schema, result.id)
-						? { id: result.id }
-						: {};
-				return response(
-					{
-						...identity,
-						kind: "error",
-						error: "monitor_failed",
-						message: error_message(error).slice(0, 1024),
-					},
-					true,
-				);
-			} finally {
-				inflight.delete(operation);
-			}
-		},
-	});
+						"id" in result &&
+						Value.Check(id_schema, result.id)
+							? { id: result.id }
+							: {};
+					return response(
+						{
+							...identity,
+							kind: "error",
+							error: "monitor_failed",
+							message: error_message(error).slice(0, 1024),
+						},
+						true,
+					);
+				} finally {
+					inflight.delete(operation);
+				}
+			},
+		});
 	pi.on("session_start", async (_event, ctx) => {
 		try {
 			await initialize(ctx);

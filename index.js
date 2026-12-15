@@ -190,26 +190,92 @@ function tool_result(data, numbered = true) {
 
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function register(pi) {
+	const scripts = new Map();
+	pi.on("tool_execution_start", (event) => {
+		if (event.toolName === "codemode")
+			scripts.set(event.toolCallId, performance.now());
+	});
+	pi.on("tool_execution_end", (event) => {
+		if (event.toolName === "codemode") scripts.delete(event.toolCallId);
+	});
+	pi.on("session_shutdown", () => {
+		scripts.clear();
+	});
+	pi.on("tool_call", (event) => {
+		if (event.toolName !== "bash" || !event.parentToolCallId) return;
+		const started = scripts.get(event.parentToolCallId);
+		if (started === undefined) return;
+		const input = /** @type {{timeout?:number}} */ (event.input);
+		const remaining = Math.floor(15 - (performance.now() - started) / 1000);
+		if (remaining < 1 || (input.timeout ?? 0) > 15) {
+			return {
+				block: true,
+				reason:
+					"Nested shell budget is 15s per script. Use monitor with yield_ms:0 for long commands, not polling loops.",
+			};
+		}
+		input.timeout = Math.min(input.timeout ?? remaining, remaining);
+	});
 	pi.on("tool_result", (event) => {
-		if (event.toolName !== "codemode" || event.isError) return;
-		const calls = /** @type {{calls?: {name:string,status:string}[]}} */ (
-			event.details
-		)?.calls;
+		if (event.toolName !== "codemode") return;
+		const calls =
+			/** @type {{calls?: {id:string,name:string,status:string,args?:string,durationMs?:number}[]}} */ (
+				event.details
+			)?.calls;
 		if (!Array.isArray(calls)) return;
-		const failures = calls.filter((call) => call.status === "error");
-		if (!failures.length) return;
-		const names = failures
-			.slice(0, 8)
-			.map((call) => call.name)
-			.join(", ");
+		const failures = calls.filter((call) => call.status !== "ok");
+		const slow = calls.some(
+			(call) => call.name === "bash" && (call.durationMs ?? 0) >= 10000,
+		);
+		if (!event.isError && !failures.length && !slow) return;
+		const mutations = calls
+			.filter(
+				(call) => call.status === "ok" && ["edit", "write"].includes(call.name),
+			)
+			.map((call) => {
+				let path;
+				try {
+					path = JSON.parse(call.args ?? "{}").path;
+				} catch {
+					/* Recorded arguments may be clipped. */
+				}
+				return {
+					id: call.id,
+					name: call.name,
+					...(typeof path === "string" ? { path: path.slice(0, 256) } : {}),
+				};
+			});
+		const summary = {
+			failed: failures.length,
+			completedFileCalls: mutations.slice(0, 16),
+			fileCallCount: mutations.length,
+		};
+		const notes = [];
+		if (failures.length)
+			notes.push(
+				"Child operations reporting errors: " +
+					failures.length +
+					"/" +
+					calls.length +
+					" (" +
+					failures
+						.slice(0, 8)
+						.map((c) => c.name)
+						.join(", ") +
+					"). Check results before assuming success.",
+			);
+		if (mutations.length)
+			notes.push(
+				"Completed file calls were not rolled back: " + JSON.stringify(summary),
+			);
+		if (slow)
+			notes.push(
+				"Slow nested shell: use monitor with yield_ms:0 instead of waiting in codemode.",
+			);
+		if (!notes.length) return;
 		return {
-			content: [
-				...event.content,
-				{
-					type: "text",
-					text: `Child operations reporting errors: ${failures.length}/${calls.length} (${names}). Check results before assuming success.`,
-				},
-			],
+			details: { .../** @type {object} */ (event.details), partial: summary },
+			content: [...event.content, { type: "text", text: notes.join("\n") }],
 		};
 	});
 	pi.registerTool({

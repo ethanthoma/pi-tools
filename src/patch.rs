@@ -249,6 +249,26 @@ fn closest_hunk_hint(lines: &[String], needle: &[String]) -> Option<(usize, usiz
     best.filter(|(_, dist)| *dist <= (target.len() / 2).max(4))
 }
 
+#[test]
+fn ambiguity_shows_distinguishing_lines_outside_repeated_hunks() {
+    let hunk = Hunk {
+        anchor: None,
+        old_lines: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+        new_lines: Vec::new(),
+    };
+    let Err(err) = apply_hunks(
+        Path::new("file"),
+        "a\nb\nc\nd\nfirst\na\nb\nc\nd\nsecond",
+        &[hunk],
+    ) else {
+        panic!("ambiguous hunk was accepted")
+    };
+    assert_eq!(err.error, "patch_ambiguous");
+    assert!(err.message.contains("lines 1, 6"));
+    assert!(err.message.contains("5 | first"));
+    assert!(err.message.contains("10 | second"));
+}
+
 fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
     let trailing_nl = content.ends_with('\n');
     let mut lines: Vec<String> = content.lines().map(str::to_owned).collect();
@@ -277,17 +297,37 @@ fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
             }
         }
         let context = |index: usize| {
-            let start = index.saturating_sub(1);
-            lines
-                .iter()
-                .enumerate()
-                .skip(start)
-                .take(3)
-                .map(|(i, line)| {
-                    format!("{} | {}", i + 1, line.chars().take(120).collect::<String>())
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
+            // The hunk itself is identical at every candidate. Show the lines
+            // immediately outside both ends, even for a long repeated block.
+            let end = index.saturating_add(hunk.old_lines.len()).min(lines.len());
+            let mut preview = Vec::new();
+            let mut previous = None;
+            for i in [
+                index.checked_sub(2),
+                index.checked_sub(1),
+                Some(index),
+                end.checked_sub(1),
+                Some(end),
+                Some(end + 1),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let Some(line) = lines.get(i) else { continue };
+                if previous == Some(i) {
+                    continue;
+                }
+                if previous.is_some_and(|p| i > p + 1) {
+                    preview.push("…".to_owned());
+                }
+                preview.push(format!(
+                    "{} | {}",
+                    i + 1,
+                    line.chars().take(120).collect::<String>()
+                ));
+                previous = Some(i);
+            }
+            preview.join("\n")
         };
         match matches.as_slice() {
             [] => {

@@ -14,6 +14,7 @@ fn request(directory: &std::path::Path, command: &str) -> Request {
         log_path: directory.join("output.log"),
         timeout_seconds: 10,
         conditions: Vec::new(),
+        service: false,
         slots_dir: directory.join("slots"),
     }
 }
@@ -368,22 +369,19 @@ fn recovery_uses_locks_and_committed_events_instead_of_signalling_saved_pids() -
 #[test]
 fn registry_retention_and_global_running_limits_are_shared_across_sessions() -> TestResult {
     let directory = tempfile::tempdir()?;
-    let mut slots = Vec::new();
-    for _ in 0..8 {
-        slots.push(store::slot(&directory.path().join("slots"))?);
-    }
-    assert!(store::slot(&directory.path().join("slots")).is_err());
-    slots.pop();
-    let mut released = store::slot(&directory.path().join("slots"));
-    for _ in 0..100 {
-        if released.is_ok() {
-            break;
-        }
-        thread::sleep(Duration::from_millis(2));
-        released = store::slot(&directory.path().join("slots"));
-    }
-    assert!(released.is_ok());
-    drop(released);
+    let slots: Vec<_> = (0..8)
+        .map(|i| {
+            let file = store::private_file(&directory.path().join(format!("{i}.lock")))?;
+            file.lock()?;
+            Ok::<_, io::Error>(file)
+        })
+        .collect::<io::Result<_>>()?;
+    let job = directory.path().join("aa/bb");
+    store::directory(&job)?;
+    let service = store::acquire(directory.path(), &job, true)?;
+    assert!(service.is_some());
+    drop(slots);
+    assert!(store::acquire(directory.path(), &job, false)?.is_some());
     let root = directory.path();
     for index in 0..128 {
         let job = reservation(root, index / 32, index);
@@ -415,6 +413,7 @@ fn reservation(root: &std::path::Path, owner: u32, index: u32) -> store::Reserva
         root: root.into(),
         acknowledged: Vec::new(),
         metadata: types::Metadata {
+            service: false,
             format_version: 1,
             id: format!("00000000-0000-0000-0000-{index:012x}"),
             owner: format!("{owner:064x}"),

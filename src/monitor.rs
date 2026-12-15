@@ -119,6 +119,8 @@ struct Request {
     timeout_seconds: u32,
     #[serde(default)]
     conditions: Vec<Condition>,
+    #[serde(default)]
+    service: bool,
     slots_dir: PathBuf,
 }
 
@@ -398,8 +400,15 @@ fn supervise_inner(request: Request, journal: &mut store::Journal) -> io::Result
         .log_path
         .parent()
         .ok_or_else(|| io::Error::other("Missing job directory"))?;
-    let _slot = store::slot(&request.slots_dir)?;
     let engine = conditions::Engine::new(&request.conditions)?;
+    let Some(_slot) = store::acquire(&request.slots_dir, root, request.service)? else {
+        return Ok(Completion {
+            outcome: Outcome::Cancelled,
+            elapsed_ms: 0,
+            log_bytes: 0,
+            log_complete: true,
+        });
+    };
     let log = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -420,6 +429,14 @@ fn supervise_inner(request: Request, journal: &mut store::Journal) -> io::Result
                 return Err(io::Error::last_os_error());
             }
             Ok(())
+        });
+    }
+    if root.join("cancel").try_exists()? {
+        return Ok(Completion {
+            outcome: Outcome::Cancelled,
+            elapsed_ms: 0,
+            log_bytes: 0,
+            log_complete: true,
         });
     }
     let started = Instant::now();

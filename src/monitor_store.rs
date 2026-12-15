@@ -7,6 +7,8 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+const COMMANDS: usize = 8;
+const SERVICES: usize = 2;
 pub const EVENTS_MAX: usize = 256;
 pub const JOURNAL_BYTES_MAX: u64 = 1024 * 1024;
 const LOG_BUDGET: u64 = 256 * 1024 * 1024;
@@ -111,6 +113,28 @@ fn inventory(root: &Path, current: &str) -> io::Result<Inventory> {
     })
 }
 
+fn pressure(pool: &Path, limit: usize) -> io::Result<serde_json::Value> {
+    let mut busy = 0;
+    for index in 0..limit {
+        let lock = pool.join(format!("{index}.lock"));
+        if !lock.try_exists()? {
+            continue;
+        }
+        match File::open(lock)?.try_lock() {
+            Err(TryLockError::WouldBlock) => busy += 1,
+            Err(TryLockError::Error(error)) => return Err(error),
+            Ok(()) => {}
+        }
+    }
+    let path = pool.join("queue.json");
+    let waiting = if path.try_exists()? {
+        read_json::<Vec<Ticket>>(&path)?.len()
+    } else {
+        0
+    };
+    Ok(serde_json::json!({"running":busy,"queued":waiting,"limit":limit}))
+}
+
 pub fn capacity(root: &Path) -> io::Result<serde_json::Value> {
     let registry = private_file(&root.join("registry.lock"))?;
     registry.lock()?;
@@ -118,7 +142,8 @@ pub fn capacity(root: &Path) -> io::Result<serde_json::Value> {
         retained, bytes, ..
     } = inventory(root, "")?;
     Ok(
-        serde_json::json!({"retained":retained,"limit":RETAINED_MAX,"log_bytes":bytes,"log_budget":LOG_BUDGET,"session_limit":RETAINED_PER_OWNER_MAX}),
+        serde_json::json!({"retained":retained,"limit":RETAINED_MAX,"log_bytes":bytes,"log_budget":LOG_BUDGET,"session_limit":RETAINED_PER_OWNER_MAX,
+            "commands":pressure(&root.join("slots"),COMMANDS)?,"services":pressure(&root.join("slots/services"),SERVICES)?}),
     )
 }
 
@@ -332,19 +357,130 @@ pub fn inspect(root: &Path) -> io::Result<serde_json::Value> {
     Ok(serde_json::json!({"completion": completion}))
 }
 
-pub fn slot(root: &Path) -> io::Result<File> {
-    directory(root)?;
-    for index in 0..8 {
+// Each supervisor owns its ticket through supervisor.lock. Keep only identities
+// here: a crashed supervisor must never cause an old command to be replayed.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+struct Ticket {
+    owner: String,
+    id: String,
+}
+
+fn advance(queue: &mut Vec<Ticket>) {
+    let served = queue.remove(0);
+    // Rotate all remaining jobs for the served owner to the back, preserving FIFO.
+    queue.sort_by_key(|ticket| ticket.owner == served.owner);
+}
+
+#[test]
+fn queued_owners_alternate_without_reordering_their_jobs() {
+    let mut queue: Vec<_> = ["a", "a", "b", "c", "b"]
+        .into_iter()
+        .enumerate()
+        .map(|(id, owner)| Ticket {
+            owner: owner.into(),
+            id: id.to_string(),
+        })
+        .collect();
+    for expected in ["0", "2", "3", "1", "4"] {
+        assert_eq!(queue[0].id, expected);
+        advance(&mut queue);
+    }
+    assert!(queue.is_empty());
+}
+
+fn available(root: &Path, capacity: usize) -> io::Result<Option<File>> {
+    for index in 0..capacity {
         let file = private_file(&root.join(format!("{index}.lock")))?;
         match file.try_lock() {
-            Ok(()) => return Ok(file),
+            Ok(()) => return Ok(Some(file)),
             Err(TryLockError::WouldBlock) => {}
             Err(TryLockError::Error(error)) => return Err(error),
         }
     }
-    Err(io::Error::other(
-        "monitor_limit: eight commands are already running",
-    ))
+    Ok(None)
+}
+
+pub fn acquire(slots: &Path, job: &Path, service: bool) -> io::Result<Option<File>> {
+    let pool = if service {
+        slots.join("services")
+    } else {
+        slots.to_owned()
+    };
+    directory(&pool)?;
+    let owner = job
+        .parent()
+        .ok_or_else(|| io::Error::other("missing owner"))?;
+    let registry = owner
+        .parent()
+        .ok_or_else(|| io::Error::other("missing registry"))?;
+    let name = |p: &Path| {
+        p.file_name()
+            .and_then(OsStr::to_str)
+            .map(str::to_owned)
+            .ok_or_else(|| io::Error::other("invalid queue identity"))
+    };
+    let ticket = Ticket {
+        owner: name(owner)?,
+        id: name(job)?,
+    };
+    let path = pool.join("queue.json");
+    let mutex = private_file(&pool.join("queue.lock"))?;
+    loop {
+        mutex.lock()?;
+        let mut queue: Vec<Ticket> = if path.try_exists()? {
+            read_json(&path)?
+        } else {
+            Vec::new()
+        };
+        let cancelled = job.join("cancel").try_exists()?;
+        let mut changed = false;
+        if cancelled {
+            queue.retain(|entry| entry != &ticket);
+            atomic_json(&path, &queue)?;
+            return Ok(None);
+        }
+        // Only the head can block progress. Discard abandoned head tickets.
+        while let Some(head) = queue.first() {
+            if head == &ticket {
+                break;
+            }
+            if [&head.owner, &head.id]
+                .iter()
+                .any(|s| s.is_empty() || !s.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-'))
+            {
+                return Err(io::Error::other("invalid monitor queue identity"));
+            }
+            let lock = registry
+                .join(&head.owner)
+                .join(&head.id)
+                .join("supervisor.lock");
+            if lock.try_exists()? {
+                match File::open(lock).and_then(|f| f.try_lock().map_err(Into::into)) {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                    _ => {}
+                }
+            }
+            queue.remove(0);
+            changed = true;
+        }
+        if !queue.contains(&ticket) {
+            queue.push(ticket.clone());
+            changed = true;
+        }
+        if queue.first() == Some(&ticket)
+            && let Some(slot) = available(&pool, if service { SERVICES } else { COMMANDS })?
+        {
+            advance(&mut queue);
+            atomic_json(&path, &queue)?;
+            return Ok(Some(slot));
+        }
+        if changed {
+            atomic_json(&path, &queue)?;
+        }
+        mutex.unlock()?;
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
 }
 
 pub fn forget(root: &Path, path: &Path) -> io::Result<()> {

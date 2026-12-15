@@ -134,7 +134,13 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 		const handle = {
 			session,
 			call,
-			monitor: async (args) => (await call("monitor", args)).structuredContent,
+			monitor: async (args) =>
+				(
+					await call(
+						args.operation === "run" ? "monitor" : "monitor_control",
+						args,
+					)
+				).structuredContent,
 		};
 		handles.push(handle);
 		return handle;
@@ -165,6 +171,11 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 		}, "supervisor published completion");
 	try {
 		current = await open();
+		const schemas = new Map(
+			current.session.agent.state.tools.map((t) => [t.name, t.parameters]),
+		);
+		assert(!("id" in schemas.get("monitor").properties));
+		assert(!("command" in schemas.get("monitor_control").properties));
 		const fast = await current.monitor({
 			operation: "run",
 			command: "printf 'α\\r\\n'; exit 7",
@@ -439,7 +450,7 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 			async () => {
 				await gate;
 				return fauxAssistantMessage(
-					fauxToolCall("monitor", { operation: "status", id: seen_id }),
+					fauxToolCall("monitor_control", { operation: "status", id: seen_id }),
 				);
 			},
 			(context) => {
@@ -721,16 +732,42 @@ setInterval(()=>{},1000);
 			active.every((job) => ["starting", "running"].includes(job.state)),
 			JSON.stringify(active),
 		);
+		const queued = await current.monitor({
+			operation: "run",
+			command: "printf queued",
+			yield_ms: 250,
+		});
+		assert.equal(queued.state, "queued", JSON.stringify(queued));
+		const pressureView = (await current.monitor({ operation: "list" }))
+			.capacity;
+		assert.deepEqual(pressureView.commands, {
+			running: 8,
+			queued: 1,
+			limit: 8,
+		});
+		assert.equal(pressureView.services.limit, 2);
+		assert.equal(queued.queue_position, 1);
+		const cancelled = await current.monitor({
+			operation: "run",
+			command: "touch should-never-exist",
+			yield_ms: 250,
+		});
+		assert.equal(cancelled.queue_position, 2);
+		await current.monitor({ operation: "cancel", id: cancelled.id });
+		await completed(cancelled);
 		assert.equal(
-			(
-				await current.monitor({
-					operation: "run",
-					command: "printf no",
-					yield_ms: 0,
-				})
-			).error,
-			"monitor_limit",
+			(await current.monitor({ operation: "status", id: cancelled.id })).state,
+			"cancelled",
 		);
+		await assert.rejects(access(join(cwd, "should-never-exist")), {
+			code: "ENOENT",
+		});
+		const service = await current.monitor({
+			operation: "run",
+			command: "printf independent",
+			service: true,
+		});
+		assert.equal(service.preview, "independent");
 		assert.equal(
 			(await current.monitor({ operation: "forget", id: active[0].id })).error,
 			"monitor_running",
@@ -747,6 +784,13 @@ setInterval(()=>{},1000);
 				),
 			"all cancellations delivered",
 		);
+		await completed(queued);
+		const released = await current.monitor({
+			operation: "status",
+			id: queued.id,
+		});
+		assert.equal(released.state, "exited");
+		assert.equal(released.preview, "queued");
 		assert.equal(
 			new Set(notices.map((event) => event.event_id)).size,
 			notices.length,

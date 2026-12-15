@@ -60,6 +60,7 @@ const hits = await tools.search({ query: "Journal", context: 2 });
 ```javascript
 await tools.monitor({
   operation: "run",
+  service: true,
   command: "./server --foreground",
   yield_ms: 0,
   conditions: [
@@ -71,10 +72,21 @@ await tools.monitor({
 
 Jobs survive reloads, session switches, and Pi crashes. When Pi is busy, the
 monitor delivers unread events after the current turn's tool results, before the
-next model request. Events returned by a successful `events` call do not wake
-the session again. When Pi is idle, unread events trigger a follow-up. Use
-`status`, `read`, `events`, `cancel`, `forget`, and `prune` to inspect or clean
-up jobs.
+next model request. Use `monitor_control` for `list`, `status`, `read`,
+`events`, `cancel`, `forget` and `prune`. Only `monitor` starts commands.
+Reading events acknowledges them after a successful tool result. Idle sessions
+receive unread events as a follow-up.
+
+The supervisor queues commands when all eight execution slots are busy.
+Persistent servers can use two separate slots with `service: true`. Waiting
+sessions rotate after each dispatch. Within a session, jobs start in queue
+order. Queue position can change when other sessions submit work. Queued jobs
+can be cancelled before launch. The execution timeout starts at launch. A
+supervisor killed while waiting is not restarted. Check status to recover its
+interrupted outcome. Listing jobs reports each pool's running and queued counts.
+Nested bash calls share a 15-second foreground deadline in codemode. Use monitor
+for longer waits. Partial results list successful file calls, which are not
+rolled back by later failures.
 
 Use `list` for jobs and global capacity. The monitor retains up to 32 jobs per
 session and 128 globally. At global pressure or above 256 MiB of logs, a new run
