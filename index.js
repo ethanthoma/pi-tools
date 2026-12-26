@@ -9,7 +9,6 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Worker } from "./worker.js";
 
-const STREAM_FILE_BYTES_MAX = 128 * 1024 * 1024;
 const PIPE_FILTER_COMMANDS = new Set([
 	"cut",
 	"egrep",
@@ -416,7 +415,6 @@ function path_requires_shell(cwd, raw_path) {
 	try {
 		const stats = statSync(resolved);
 		if (!stats.isFile() && !stats.isDirectory()) return true;
-		if (stats.isFile() && stats.size > STREAM_FILE_BYTES_MAX) return true;
 	} catch {
 		/* Missing or unexpanded paths are checked by the file tools. */
 	}
@@ -459,7 +457,7 @@ function blocked_file_inspection_reason(command, cwd, active_tools) {
 		statements.length > 1 && active.has("codemode")
 			? " Batch multiple file calls in codemode instead of chaining shell commands."
 			: "";
-	return `Use ${tools_list} instead of shell file inspection (read streams up to 128 MiB with offset/limit; search accepts a directory or single file path as root).${batch_hint}`;
+	return `Use ${tools_list} instead of shell file inspection (read streams files of any size with offset/limit; search streams files of any size across all cores and accepts a directory or single file path as root).${batch_hint}`;
 }
 
 const nix_bin = "@piFiles@/bin/pi-files";
@@ -799,7 +797,7 @@ export default function register(pi) {
 		name: "search",
 		label: "Search",
 		description:
-			"Search NUL-free UTF-8 files, one line at a time. root may be a directory or a single file path (relative to cwd by default). Literal and case-sensitive by default, with explicit regex mode and case_sensitive=false. Directory searches use the same include/exclude/hidden rules as find. Streams files up to 128 MiB. Returns exact whole-line content, 1-based line ranges, and freshly validated revisions usable by edit (for files up to 16 MiB). context is 0..5 lines on each side. Empty matches succeed. Follow next_cursor for continuation. Oversized files are counted and make complete=false even when next_cursor=null. Unreadable files fail explicitly. Default page: 20, maximum 100, within 32 KiB.",
+			"Search NUL-free UTF-8 files of any size in parallel across all cores, one line at a time. root may be a directory or a single file path (relative to cwd by default). Literal and case-sensitive by default, with explicit regex mode and case_sensitive=false. Directory searches use the same include/exclude/hidden rules as find. Returns exact whole-line content, 1-based line ranges, and freshly validated revisions usable by edit. context is 0..5 lines on each side. Empty matches succeed. Follow next_cursor for continuation. Unreadable files fail explicitly. Default page: 20, maximum 100, within 32 KiB.",
 		promptSnippet:
 			"Search literal text or regex with exact line context and edit revisions",
 		promptGuidelines: [
@@ -846,10 +844,10 @@ export default function register(pi) {
 		name: "read",
 		label: "Read",
 		description:
-			"Read UTF-8 text with a revision and exact, unannotated structured content. Window mode returns whole lines within 32 KiB and at most 1000 lines, with next_line for continuation, streaming files up to 128 MiB. Complete mode returns the entire file or a size error, never partial content. Images use Pi's built-in reader.",
+			"Read UTF-8 text of any size with a revision and exact, unannotated structured content. Window mode streams and indexes files in parallel across all cores, returning whole lines within 32 KiB and at most 1000 lines, with next_line for continuation. Complete mode returns the entire file or a size error, never partial content. Images use Pi's built-in reader.",
 		promptSnippet: "Read text with revisions, explicit completeness, or images",
 		promptGuidelines: [
-			"Use read instead of shell cat, sed, head, or tail to inspect files (including large files up to 128 MiB via offset/limit). Batch multiple reads and searches in codemode instead of chaining shell commands.",
+			"Use read instead of shell cat, sed, head, or tail to inspect files of any size (via offset/limit). Batch multiple reads and searches in codemode instead of chaining shell commands.",
 			"Read relevant content before editing and copy its revision. Search revisions also cover the lines returned in a match. In codemode, read returns an object: use result.content, not the whole result, as file text. Check kind and complete before parsing a whole document.",
 			"Use read mode=complete for JSON up to 32 KiB. For larger JSON, use jq to select fields instead of parsing partial windows. Window reads return next_line without adding annotations to content.",
 		],

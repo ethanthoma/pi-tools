@@ -1,23 +1,27 @@
-use crate::{
-    Failure, OUTPUT_BYTES_MAX, Result, Utf8StreamValidator, finalize_revision, operational,
-    revision_digest, same_file_state, text_snapshot,
+use crate::parallel_io::{
+    self, ByteMatcher, ParallelFileOutcome, ParallelMatchContent, ParallelSearchFileResult,
+    SLAB_BYTES,
 };
-use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
+use crate::{Failure, OUTPUT_BYTES_MAX, Result, operational, same_file_state, text_snapshot};
+use aho_corasick::AhoCorasickBuilder;
 use globset::{Glob, GlobSet, GlobSetBuilder};
-use ignore::WalkBuilder;
+use ignore::{WalkBuilder, WalkState};
+use memchr::memmem::Finder;
 use neo_frizbee::{CaseMatching, Config, Matcher, UnicodeMatching};
-use regex::RegexBuilder;
+use regex::bytes::RegexBuilder as BytesRegexBuilder;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CACHE_ROOTS_MAX: usize = 8;
 
@@ -80,12 +84,8 @@ thread_local! {
         RefCell::new(HashMap::new());
 }
 
-const ENTRIES_MAX: usize = 100_000;
-const PAGE_FILES_BYTES_MAX: u64 = 128 * 1024 * 1024;
 const PAGE_ENVELOPE_BYTES: usize = 128;
-const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-
-const _: () = assert!(crate::STREAM_FILE_BYTES_MAX <= PAGE_FILES_BYTES_MAX);
+const PARALLEL_FIND_THRESHOLD: usize = 4096;
 
 #[derive(Debug, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -196,9 +196,9 @@ pub(crate) struct SearchPage {
 pub(crate) struct ContentMatch {
     pub path: PathBuf,
     pub revision: String,
-    pub line: u32,
-    pub start_line: u32,
-    pub end_line: u32,
+    pub line: u64,
+    pub start_line: u64,
+    pub end_line: u64,
     pub content: String,
 }
 
@@ -403,6 +403,7 @@ fn inventory(scope: &Scope, identity: &[u8], root_kind: RootKind) -> Result<Inve
                 .follow_links(false)
                 .require_git(false)
                 .git_global(false)
+                .threads(parallel_io::worker_count())
                 .filter_entry(move |entry| {
                     if entry.file_name() == ".git" {
                         return false;
@@ -417,53 +418,175 @@ fn inventory(scope: &Scope, identity: &[u8], root_kind: RootKind) -> Result<Inve
                     }
                     true
                 });
-            let mut walked = Vec::new();
-            let mut directories = Vec::new();
-            for (index, entry) in builder.build().enumerate() {
-                if index >= ENTRIES_MAX {
-                    return Err(Failure::new(
-                        "scope_too_large",
-                        "Traversal exceeds 100000 entries. Narrow root.",
-                    ));
-                }
-                let entry = match entry {
-                    Ok(entry) => entry,
-                    Err(error) if index > 0 && is_ignorable_walk_error(&error) => continue,
-                    Err(error) => return Err(Failure::new("discovery_failed", error.to_string())),
-                };
-                if let Some(error) = entry.error() {
-                    if index > 0 && is_ignorable_walk_error(error) {
-                        continue;
-                    }
-                    return Err(Failure::new("discovery_failed", error.to_string()));
-                }
-                if entry.file_type().is_some_and(|kind| kind.is_dir()) {
-                    directories.push(entry.path().to_owned());
-                    continue;
-                }
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                    continue;
-                }
-                let relative = entry
-                    .path()
-                    .strip_prefix(&root)
-                    .map_err(|error| Failure::new("invalid_path", error.to_string()))?;
-                let relative = relative.to_str().ok_or_else(|| {
-                    Failure::new("unsupported_path", "A discovered path is not valid UTF-8")
-                })?;
-                let metadata = match entry.metadata() {
-                    Ok(metadata) => metadata,
-                    Err(error) if is_ignorable_walk_error(&error) => continue,
-                    Err(error) => return Err(Failure::new("discovery_failed", error.to_string())),
-                };
-                walked.push(Entry {
-                    path: entry.path().to_owned(),
-                    relative: relative.to_owned(),
-                    metadata,
-                });
+            let shared_walked: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+            let shared_dirs: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+            let shared_error: Mutex<Option<Failure>> = Mutex::new(None);
+            let root_ref = &root;
+            let walked_ref = &shared_walked;
+            let dirs_ref = &shared_dirs;
+            let error_ref = &shared_error;
+
+            struct LocalCollector<'a> {
+                root: &'a Path,
+                files: Vec<Entry>,
+                dirs: Vec<PathBuf>,
+                shared_files: &'a Mutex<Vec<Entry>>,
+                shared_dirs: &'a Mutex<Vec<PathBuf>>,
+                shared_error: &'a Mutex<Option<Failure>>,
+                cacheable: bool,
             }
-            walked.sort_by(|first, second| first.relative.cmp(&second.relative));
-            if cacheable && let Some(guard) = InotifyGuard::new(&directories) {
+
+            impl Drop for LocalCollector<'_> {
+                fn drop(&mut self) {
+                    if !self.files.is_empty()
+                        && let Ok(mut guard) = self.shared_files.lock()
+                    {
+                        guard.append(&mut self.files);
+                    }
+                    if self.cacheable
+                        && !self.dirs.is_empty()
+                        && let Ok(mut guard) = self.shared_dirs.lock()
+                    {
+                        guard.append(&mut self.dirs);
+                    }
+                }
+            }
+
+            impl<'a> ignore::ParallelVisitor for LocalCollector<'a> {
+                fn visit(
+                    &mut self,
+                    entry: std::result::Result<ignore::DirEntry, ignore::Error>,
+                ) -> WalkState {
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(error) if is_ignorable_walk_error(&error) => {
+                            return WalkState::Continue;
+                        }
+                        Err(error) => {
+                            if let Ok(mut guard) = self.shared_error.lock()
+                                && guard.is_none()
+                            {
+                                *guard = Some(Failure::new("discovery_failed", error.to_string()));
+                            }
+                            return WalkState::Quit;
+                        }
+                    };
+                    if let Some(error) = entry.error() {
+                        if entry.depth() > 0 && is_ignorable_walk_error(error) {
+                            return WalkState::Continue;
+                        }
+                        if let Ok(mut guard) = self.shared_error.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some(Failure::new("discovery_failed", error.to_string()));
+                        }
+                        return WalkState::Quit;
+                    }
+                    if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+                        if self.cacheable {
+                            self.dirs.push(entry.path().to_owned());
+                        }
+                        return WalkState::Continue;
+                    }
+                    if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                        return WalkState::Continue;
+                    }
+                    let relative = match entry.path().strip_prefix(self.root) {
+                        Ok(rel) => rel,
+                        Err(error) => {
+                            if let Ok(mut guard) = self.shared_error.lock()
+                                && guard.is_none()
+                            {
+                                *guard = Some(Failure::new("invalid_path", error.to_string()));
+                            }
+                            return WalkState::Quit;
+                        }
+                    };
+                    let Some(relative) = relative.to_str() else {
+                        if let Ok(mut guard) = self.shared_error.lock()
+                            && guard.is_none()
+                        {
+                            *guard = Some(Failure::new(
+                                "unsupported_path",
+                                "A discovered path is not valid UTF-8",
+                            ));
+                        }
+                        return WalkState::Quit;
+                    };
+                    let metadata = match entry.metadata() {
+                        Ok(metadata) => metadata,
+                        Err(error) if is_ignorable_walk_error(&error) => {
+                            return WalkState::Continue;
+                        }
+                        Err(error) => {
+                            if let Ok(mut guard) = self.shared_error.lock()
+                                && guard.is_none()
+                            {
+                                *guard = Some(Failure::new("discovery_failed", error.to_string()));
+                            }
+                            return WalkState::Quit;
+                        }
+                    };
+                    self.files.push(Entry {
+                        path: entry.path().to_owned(),
+                        relative: relative.to_owned(),
+                        metadata,
+                    });
+                    WalkState::Continue
+                }
+            }
+
+            struct CollectorBuilder<'a> {
+                root: &'a Path,
+                shared_files: &'a Mutex<Vec<Entry>>,
+                shared_dirs: &'a Mutex<Vec<PathBuf>>,
+                shared_error: &'a Mutex<Option<Failure>>,
+                cacheable: bool,
+            }
+
+            impl<'s, 'a> ignore::ParallelVisitorBuilder<'s> for CollectorBuilder<'a>
+            where
+                'a: 's,
+            {
+                fn build(&mut self) -> Box<dyn ignore::ParallelVisitor + 's> {
+                    Box::new(LocalCollector {
+                        root: self.root,
+                        files: Vec::new(),
+                        dirs: Vec::new(),
+                        shared_files: self.shared_files,
+                        shared_dirs: self.shared_dirs,
+                        shared_error: self.shared_error,
+                        cacheable: self.cacheable,
+                    })
+                }
+            }
+
+            let mut visitor_builder = CollectorBuilder {
+                root: root_ref,
+                shared_files: walked_ref,
+                shared_dirs: dirs_ref,
+                shared_error: error_ref,
+                cacheable,
+            };
+            builder.build_parallel().visit(&mut visitor_builder);
+
+            if let Ok(mut guard) = shared_error.lock()
+                && let Some(failure) = guard.take()
+            {
+                return Err(failure);
+            }
+            let mut walked = shared_walked
+                .into_inner()
+                .map_err(|_| Failure::new("discovery_failed", "Walk collector lock poisoned"))?;
+            let directories = shared_dirs
+                .into_inner()
+                .map_err(|_| Failure::new("discovery_failed", "Walk directory lock poisoned"))?;
+            walked.sort_unstable_by(|first, second| first.relative.cmp(&second.relative));
+            if parallel_io::caches_enabled()
+                && cacheable
+                && directories.len() <= 8192
+                && let Some(guard) = InotifyGuard::new(&directories)
+            {
                 WALK_CACHE.with(|cache| {
                     let mut cache = cache.borrow_mut();
                     if cache.len() >= CACHE_ROOTS_MAX {
@@ -533,23 +656,71 @@ pub(crate) fn find(request: FindRequest) -> Result<FindPage> {
     };
     let inventory = inventory(&request.scope, &identity, RootKind::DirectoryOnly)?;
     let names: Vec<&str> = inventory.relatives.iter().map(String::as_str).collect();
-    let candidates: Vec<(usize, u16)> = match &query_glob {
-        Some(glob) => names
-            .iter()
+    let workers = parallel_io::worker_count();
+    let candidates: Vec<(usize, u16)> = if workers > 1 && names.len() >= PARALLEL_FIND_THRESHOLD {
+        let chunk_size = names.len().div_ceil(workers);
+        let chunks: Vec<(usize, &[&str])> = names
+            .chunks(chunk_size)
             .enumerate()
-            .filter(|(_, name)| glob.is_match(name))
-            .map(|(index, _)| (index, 0))
+            .map(|(chunk_idx, chunk)| (chunk_idx * chunk_size, chunk))
+            .collect();
+        let active_workers = workers.min(chunks.len());
+        debug_assert_eq!(active_workers, chunks.len());
+        let buckets: Vec<Mutex<Vec<(usize, u16)>>> = (0..active_workers)
+            .map(|_| Mutex::new(Vec::new()))
+            .collect();
+        let glob_ref = query_glob.as_ref();
+        let query_ref = request.query.as_str();
+        parallel_io::global_pool().run(active_workers, |worker_id| {
+            let (base, chunk) = chunks[worker_id];
+            let local: Vec<(usize, u16)> = match glob_ref {
+                Some(glob) => chunk
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, name)| glob.is_match(name))
+                    .map(|(offset, _)| (base + offset, 0))
+                    .collect(),
+                None => Matcher::new(
+                    query_ref,
+                    &Config::default()
+                        .casing(CaseMatching::Ignore)
+                        .unicode(UnicodeMatching::Always),
+                )
+                .match_list(chunk)
+                .into_iter()
+                .map(|found| (base + found.index as usize, found.score))
+                .collect(),
+            };
+            if let Ok(mut bucket) = buckets[worker_id].lock() {
+                *bucket = local;
+            }
+        });
+        let mut merged = Vec::new();
+        for bucket in buckets {
+            if let Ok(mut part) = bucket.into_inner() {
+                merged.append(&mut part);
+            }
+        }
+        merged
+    } else {
+        match &query_glob {
+            Some(glob) => names
+                .iter()
+                .enumerate()
+                .filter(|(_, name)| glob.is_match(name))
+                .map(|(index, _)| (index, 0))
+                .collect(),
+            None => Matcher::new(
+                request.query.as_str(),
+                &Config::default()
+                    .casing(CaseMatching::Ignore)
+                    .unicode(UnicodeMatching::Always),
+            )
+            .match_list(&names)
+            .into_iter()
+            .map(|found| (found.index as usize, found.score))
             .collect(),
-        None => Matcher::new(
-            request.query.as_str(),
-            &Config::default()
-                .casing(CaseMatching::Ignore)
-                .unicode(UnicodeMatching::Always),
-        )
-        .match_list(&names)
-        .into_iter()
-        .map(|found| (found.index as usize, found.score))
-        .collect(),
+        }
     };
     let query_lower = request.query.to_lowercase();
     let mut ranked: Vec<_> = candidates
@@ -621,7 +792,7 @@ pub(crate) fn find(request: FindRequest) -> Result<FindPage> {
 
 struct SearchPosition {
     file: usize,
-    line: usize,
+    line: u64,
     skipped: Skipped,
 }
 
@@ -632,7 +803,9 @@ impl SearchPosition {
                 let parts = cursor_parts(cursor, fingerprint, 5)?;
                 Self {
                     file: cursor_number(parts[1])?,
-                    line: cursor_number(parts[2])?,
+                    line: parts[2]
+                        .parse::<u64>()
+                        .map_err(|error| Failure::new("invalid_cursor", error.to_string()))?,
                     skipped: Skipped {
                         binary: cursor_number(parts[3])?
                             .try_into()
@@ -663,20 +836,35 @@ impl SearchPosition {
     }
 }
 
-fn search_cursor(fingerprint: &str, file: usize, line: usize, skipped: &Skipped) -> String {
+fn search_cursor(fingerprint: &str, file: usize, line: u64, skipped: &Skipped) -> String {
     format!(
         "{fingerprint}:{file}:{line}:{}:{}",
         skipped.binary, skipped.oversized
     )
 }
 
-const CONTENT_CACHE_FILE_MAX: usize = 256 * 1024;
-const CONTENT_CACHE_TOTAL_MAX: usize = 64 * 1024 * 1024;
+const CONTENT_CACHE_FILE_MAX: usize = SLAB_BYTES;
+const CONTENT_CACHE_TOTAL_MAX: usize = 128 * 1024 * 1024;
 
 type FileKey = (u64, u64, u64, i64, i64);
 
+#[derive(Clone)]
+enum CachedSmallFile {
+    Binary,
+    Text(std::sync::Arc<str>),
+}
+
+impl CachedSmallFile {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Binary => 0,
+            Self::Text(text) => text.len(),
+        }
+    }
+}
+
 struct ContentCache {
-    entries: HashMap<FileKey, std::sync::Arc<str>>,
+    entries: HashMap<FileKey, CachedSmallFile>,
     total_bytes: usize,
 }
 
@@ -690,6 +878,23 @@ fn content_cache() -> &'static std::sync::RwLock<ContentCache> {
     })
 }
 
+fn merge_content_cache(pending: Vec<(FileKey, CachedSmallFile)>) {
+    if pending.is_empty() || !parallel_io::caches_enabled() {
+        return;
+    }
+    if let Ok(mut cache) = content_cache().write() {
+        for (key, value) in pending {
+            let bytes = value.byte_len();
+            if cache.total_bytes + bytes > CONTENT_CACHE_TOTAL_MAX {
+                cache.entries.clear();
+                cache.total_bytes = 0;
+            }
+            cache.total_bytes += bytes;
+            cache.entries.insert(key, value);
+        }
+    }
+}
+
 fn file_key(metadata: &Metadata) -> FileKey {
     (
         metadata.dev(),
@@ -698,19 +903,6 @@ fn file_key(metadata: &Metadata) -> FileKey {
         metadata.mtime(),
         metadata.mtime_nsec(),
     )
-}
-
-fn binary_prefix(path: &Path) -> std::io::Result<bool> {
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(std::io::Error::other("Not a regular file"));
-    }
-    let mut prefix = [0; 8192];
-    let count = file.read(&mut prefix)?;
-    Ok(memchr::memchr(0, &prefix[..count]).is_some())
 }
 
 fn search_file_error(entry: &Entry, mut failure: Failure) -> Failure {
@@ -724,472 +916,28 @@ struct MatchedFile {
     revision: String,
 }
 
-enum StoredLine {
-    Text(String),
-    TooLarge,
-}
-
-enum StreamMatchContent {
-    Text(String),
-    TooLarge,
-}
-
-struct StreamMatch {
-    line_index: usize,
-    start_line_index: usize,
-    end_line_index: usize,
-    content: StreamMatchContent,
-}
-
-struct PendingMatch {
-    line_index: usize,
-    start_line_index: usize,
-    end_line_index: usize,
-    content: StreamMatchContent,
-    trailing_needed: usize,
-}
-
-struct StreamMatchedFile {
-    path: PathBuf,
-    revision: String,
-    total_lines: usize,
-    matches: Vec<StreamMatch>,
-    truncated: bool,
-}
-
 enum ScanOutcome {
     Binary,
-    Oversized,
     NoMatch,
     Matched(MatchedFile),
-    StreamMatched(StreamMatchedFile),
+    ParallelMatched(ParallelSearchFileResult),
 }
 
-#[derive(Clone, Copy)]
-struct StreamSearchParams<'a> {
-    start_line: usize,
-    literal_prefilter: Option<&'a AhoCorasick>,
-    literal_query_len: usize,
-    matcher: &'a regex::Regex,
-    context: usize,
-    max_matches: usize,
-}
-
-enum CompleteLine<'a> {
-    Fits(&'a str),
-    Oversized { matched: bool },
-}
-
-fn literal_chunk_matches(
-    ac: &AhoCorasick,
-    overlap: &mut Vec<u8>,
-    segment: &[u8],
-    overlap_max: usize,
-) -> bool {
-    let matched = if overlap.is_empty() {
-        ac.is_match(segment)
-    } else {
-        let mut window = Vec::with_capacity(overlap.len() + segment.len());
-        window.extend_from_slice(overlap);
-        window.extend_from_slice(segment);
-        ac.is_match(&window)
-    };
-    if !matched && overlap_max > 0 {
-        if segment.len() >= overlap_max {
-            overlap.clear();
-            overlap.extend_from_slice(&segment[segment.len() - overlap_max..]);
-        } else {
-            let keep = overlap_max.saturating_sub(segment.len());
-            if overlap.len() > keep {
-                let drop = overlap.len() - keep;
-                overlap.drain(..drop);
-            }
-            overlap.extend_from_slice(segment);
-        }
-    }
-    matched
-}
-
-struct StreamScanner<'a> {
-    params: StreamSearchParams<'a>,
-    overlap_max: usize,
-    context_start: usize,
-    line_buffer: Vec<u8>,
-    line_oversized: bool,
-    oversized_matched: bool,
-    literal_overlap: Vec<u8>,
-    ring_before: VecDeque<StoredLine>,
-    pending: VecDeque<PendingMatch>,
-    collected: Vec<StreamMatch>,
-    collected_bytes: usize,
-    stop_new_matches: bool,
-    truncated: bool,
-}
-
-impl<'a> StreamScanner<'a> {
-    fn new(params: StreamSearchParams<'a>) -> Self {
-        Self {
-            params,
-            overlap_max: params.literal_query_len.saturating_sub(1),
-            context_start: params.start_line.saturating_sub(params.context),
-            line_buffer: Vec::new(),
-            line_oversized: false,
-            oversized_matched: false,
-            literal_overlap: Vec::new(),
-            ring_before: VecDeque::with_capacity(params.context),
-            pending: VecDeque::new(),
-            collected: Vec::new(),
-            collected_bytes: 0,
-            stop_new_matches: false,
-            truncated: false,
-        }
-    }
-
-    fn fast_tail(&self) -> bool {
-        self.stop_new_matches && self.pending.is_empty()
-    }
-
-    fn wants_line(&self, line_index: usize) -> bool {
-        line_index >= self.context_start && !self.fast_tail()
-    }
-
-    fn append_segment(&mut self, segment: &[u8], line_index: usize) {
-        if !self.line_oversized {
-            if self.line_buffer.len() + segment.len() <= OUTPUT_BYTES_MAX {
-                self.line_buffer.extend_from_slice(segment);
-                return;
-            }
-            self.line_oversized = true;
-            if line_index >= self.params.start_line && !self.stop_new_matches {
-                if let Some(prefilter) = self.params.literal_prefilter {
-                    if prefilter.is_match(self.line_buffer.as_slice()) {
-                        self.oversized_matched = true;
-                    } else {
-                        if self.overlap_max > 0 {
-                            let tail_start =
-                                self.line_buffer.len().saturating_sub(self.overlap_max);
-                            self.literal_overlap.clear();
-                            self.literal_overlap
-                                .extend_from_slice(&self.line_buffer[tail_start..]);
-                        }
-                        if literal_chunk_matches(
-                            prefilter,
-                            &mut self.literal_overlap,
-                            segment,
-                            self.overlap_max,
-                        ) {
-                            self.oversized_matched = true;
-                        }
-                    }
-                    self.line_buffer.clear();
-                } else if self.line_buffer.len() + segment.len() <= crate::FILE_BYTES_MAX as usize {
-                    self.line_buffer.extend_from_slice(segment);
-                } else {
-                    self.line_buffer.clear();
-                }
-            } else {
-                self.line_buffer.clear();
-            }
-        } else if line_index >= self.params.start_line
-            && !self.stop_new_matches
-            && !self.oversized_matched
-        {
-            if let Some(prefilter) = self.params.literal_prefilter {
-                if literal_chunk_matches(
-                    prefilter,
-                    &mut self.literal_overlap,
-                    segment,
-                    self.overlap_max,
-                ) {
-                    self.oversized_matched = true;
-                }
-            } else if self.line_buffer.len() + segment.len() <= crate::FILE_BYTES_MAX as usize {
-                self.line_buffer.extend_from_slice(segment);
-            }
-        }
-    }
-
-    fn finish_line(&mut self, line_index: usize) -> std::result::Result<(), ()> {
-        let payload = if !self.line_oversized {
-            let text = std::str::from_utf8(&self.line_buffer).map_err(|_| ())?;
-            CompleteLine::Fits(text)
-        } else {
-            if self.params.literal_prefilter.is_none()
-                && !self.oversized_matched
-                && !self.line_buffer.is_empty()
-                && line_index >= self.params.start_line
-                && !self.stop_new_matches
-                && let Ok(text) = std::str::from_utf8(&self.line_buffer)
-            {
-                self.oversized_matched = self.params.matcher.is_match(text);
-            }
-            CompleteLine::Oversized {
-                matched: self.oversized_matched,
-            }
-        };
-        for item in &mut self.pending {
-            item.end_line_index = line_index;
-            item.trailing_needed -= 1;
-            match (&mut item.content, &payload) {
-                (StreamMatchContent::Text(buffer), CompleteLine::Fits(text))
-                    if buffer.len() + text.len() <= OUTPUT_BYTES_MAX =>
-                {
-                    buffer.push_str(text);
-                }
-                _ => item.content = StreamMatchContent::TooLarge,
-            }
-        }
-        while self
-            .pending
-            .front()
-            .is_some_and(|item| item.trailing_needed == 0)
-        {
-            if let Some(done) = self.pending.pop_front() {
-                if let StreamMatchContent::Text(ref text) = done.content {
-                    self.collected_bytes += text.len();
-                }
-                self.collected.push(StreamMatch {
-                    line_index: done.line_index,
-                    start_line_index: done.start_line_index,
-                    end_line_index: done.end_line_index,
-                    content: done.content,
-                });
-            }
-        }
-        if line_index >= self.params.start_line && !self.stop_new_matches {
-            let matched = match payload {
-                CompleteLine::Fits(text) => match self.params.literal_prefilter {
-                    Some(prefilter) => prefilter.is_match(text.as_bytes()),
-                    None => self.params.matcher.is_match(text),
-                },
-                CompleteLine::Oversized { matched } => matched,
-            };
-            if matched {
-                let start_line_index = line_index.saturating_sub(self.params.context);
-                let content = match payload {
-                    CompleteLine::Oversized { .. } => StreamMatchContent::TooLarge,
-                    CompleteLine::Fits(text) => {
-                        let mut assembled = String::new();
-                        let mut ok = true;
-                        for previous in &self.ring_before {
-                            match previous {
-                                StoredLine::Text(previous_text)
-                                    if assembled.len() + previous_text.len()
-                                        <= OUTPUT_BYTES_MAX =>
-                                {
-                                    assembled.push_str(previous_text);
-                                }
-                                _ => {
-                                    ok = false;
-                                    break;
-                                }
-                            }
-                        }
-                        if ok && assembled.len() + text.len() <= OUTPUT_BYTES_MAX {
-                            assembled.push_str(text);
-                            StreamMatchContent::Text(assembled)
-                        } else {
-                            StreamMatchContent::TooLarge
-                        }
-                    }
-                };
-                if self.params.context == 0 {
-                    if let StreamMatchContent::Text(ref text) = content {
-                        self.collected_bytes += text.len();
-                    }
-                    self.collected.push(StreamMatch {
-                        line_index,
-                        start_line_index,
-                        end_line_index: line_index,
-                        content,
-                    });
-                } else {
-                    self.pending.push_back(PendingMatch {
-                        line_index,
-                        start_line_index,
-                        end_line_index: line_index,
-                        content,
-                        trailing_needed: self.params.context,
-                    });
-                }
-                let pending_bytes: usize = self
-                    .pending
-                    .iter()
-                    .map(|item| match &item.content {
-                        StreamMatchContent::Text(text) => text.len(),
-                        StreamMatchContent::TooLarge => 0,
-                    })
-                    .sum();
-                if self.collected.len() + self.pending.len() >= self.params.max_matches
-                    || self.collected_bytes + pending_bytes >= OUTPUT_BYTES_MAX
-                {
-                    self.stop_new_matches = true;
-                    self.truncated = true;
-                }
-            }
-        }
-        if self.params.context > 0 && !self.stop_new_matches && line_index >= self.context_start {
-            if self.ring_before.len() == self.params.context {
-                self.ring_before.pop_front();
-            }
-            self.ring_before.push_back(match payload {
-                CompleteLine::Fits(text) => StoredLine::Text(text.to_owned()),
-                CompleteLine::Oversized { .. } => StoredLine::TooLarge,
-            });
-        }
-        self.line_buffer.clear();
-        self.literal_overlap.clear();
-        self.line_oversized = false;
-        self.oversized_matched = false;
-        Ok(())
-    }
-}
-
-fn scan_large_file(entry: &Entry, params: &StreamSearchParams<'_>) -> Result<ScanOutcome> {
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(&entry.path)
-        .map_err(|error| search_file_error(entry, operational(error)))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| search_file_error(entry, operational(error)))?;
-    if !metadata.is_file() {
-        return Err(search_file_error(
-            entry,
-            Failure::new("not_a_file", "Path is not a regular file"),
-        ));
-    }
-    if !same_file_state(&metadata, &entry.metadata) {
-        return Err(Failure::new(
-            "stale_inventory",
-            "A file changed while searching. Restart without cursor.",
-        ));
-    }
-    if metadata.len() > crate::STREAM_FILE_BYTES_MAX {
-        if binary_prefix(&entry.path)
-            .map_err(|error| search_file_error(entry, operational(error)))?
-        {
-            return Ok(ScanOutcome::Binary);
-        }
-        return Ok(ScanOutcome::Oversized);
-    }
-
-    let mut digest = revision_digest(&entry.path);
-    let mut utf8 = Utf8StreamValidator::default();
-    let mut scanner = StreamScanner::new(*params);
-    let mut chunk_buffer = [0_u8; STREAM_CHUNK_BYTES];
-    let mut total_bytes = 0_u64;
-    let mut total_lines = 0_usize;
-    let mut line_index = 0_usize;
-    let mut current_line_has_bytes = false;
-
-    loop {
-        let count = file
-            .read(&mut chunk_buffer)
-            .map_err(|error| search_file_error(entry, operational(error)))?;
-        if count == 0 {
-            break;
-        }
-        total_bytes += count as u64;
-        if total_bytes > crate::STREAM_FILE_BYTES_MAX {
-            return Ok(ScanOutcome::Oversized);
-        }
-        let chunk = &chunk_buffer[..count];
-        if !utf8.push(chunk) {
-            return Ok(ScanOutcome::Binary);
-        }
-        digest.update(chunk);
-
-        if scanner.fast_tail() {
-            let newlines = memchr::memchr_iter(b'\n', chunk).count();
-            total_lines += newlines;
-            line_index += newlines;
-            current_line_has_bytes = chunk.last() != Some(&b'\n');
-            continue;
-        }
-
-        let mut position = 0_usize;
-        for newline in memchr::memchr_iter(b'\n', chunk) {
-            if scanner.wants_line(line_index) {
-                scanner.append_segment(&chunk[position..=newline], line_index);
-                if scanner.finish_line(line_index).is_err() {
-                    return Ok(ScanOutcome::Binary);
-                }
-            }
-            total_lines += 1;
-            line_index += 1;
-            current_line_has_bytes = false;
-            position = newline + 1;
-        }
-        if position < chunk.len() {
-            if scanner.wants_line(line_index) {
-                scanner.append_segment(&chunk[position..], line_index);
-            }
-            current_line_has_bytes = true;
-        }
-    }
-
-    if !utf8.finish() {
-        return Ok(ScanOutcome::Binary);
-    }
-    if current_line_has_bytes {
-        if scanner.wants_line(line_index) && scanner.finish_line(line_index).is_err() {
-            return Ok(ScanOutcome::Binary);
-        }
-        total_lines += 1;
-    }
-    while let Some(done) = scanner.pending.pop_front() {
-        scanner.collected.push(StreamMatch {
-            line_index: done.line_index,
-            start_line_index: done.start_line_index,
-            end_line_index: done.end_line_index,
-            content: done.content,
-        });
-    }
-
-    let current_metadata = std::fs::metadata(&entry.path)
-        .map_err(|error| search_file_error(entry, operational(error)))?;
-    if !same_file_state(&metadata, &current_metadata) {
-        return Err(Failure::new(
-            "stale_inventory",
-            "A file changed while searching. Restart without cursor.",
-        ));
-    }
-    if params.start_line > total_lines {
-        return Err(Failure::new("invalid_cursor", "Cursor line is past EOF"));
-    }
-    if scanner.collected.is_empty() {
-        return Ok(ScanOutcome::NoMatch);
-    }
-    Ok(ScanOutcome::StreamMatched(StreamMatchedFile {
-        path: entry.path.clone(),
-        revision: finalize_revision(digest),
-        total_lines,
-        matches: scanner.collected,
-        truncated: scanner.truncated,
-    }))
-}
-
-fn scan_file(entry: &Entry, params: &StreamSearchParams<'_>) -> Result<ScanOutcome> {
-    if entry.metadata.len() > crate::STREAM_FILE_BYTES_MAX {
-        if binary_prefix(&entry.path)
-            .map_err(|error| search_file_error(entry, operational(error)))?
-        {
-            return Ok(ScanOutcome::Binary);
-        }
-        return Ok(ScanOutcome::Oversized);
-    }
-    if entry.metadata.len() > crate::FILE_BYTES_MAX {
-        return scan_large_file(entry, params);
-    }
-    let literal_prefilter = params.literal_prefilter;
-    let matcher = params.matcher;
+fn scan_small_file(
+    entry: &Entry,
+    matcher: &ByteMatcher<'_>,
+    pending_cache: &mut Vec<(FileKey, CachedSmallFile)>,
+) -> Result<ScanOutcome> {
     let key = file_key(&entry.metadata);
-    let cached = content_cache()
-        .read()
-        .ok()
-        .and_then(|cache| cache.entries.get(&key).cloned());
+    let cache_enabled = parallel_io::caches_enabled();
+    let cached = if cache_enabled {
+        content_cache()
+            .read()
+            .ok()
+            .and_then(|cache| cache.entries.get(&key).cloned())
+    } else {
+        None
+    };
     let content: String = if let Some(cached) = cached {
         // Re-verify metadata via stat (fast) to preserve stale_inventory detection.
         let metadata = std::fs::symlink_metadata(&entry.path)
@@ -1200,14 +948,15 @@ fn scan_file(entry: &Entry, params: &StreamSearchParams<'_>) -> Result<ScanOutco
                 "A file changed while searching. Restart without cursor.",
             ));
         }
-        let has_match = match literal_prefilter {
-            Some(prefilter) => prefilter.is_match(cached.as_bytes()),
-            None => matcher.is_match(&cached),
-        };
-        if !has_match {
-            return Ok(ScanOutcome::NoMatch);
+        match cached {
+            CachedSmallFile::Binary => return Ok(ScanOutcome::Binary),
+            CachedSmallFile::Text(text) => {
+                if !matcher.is_match(text.as_bytes()) {
+                    return Ok(ScanOutcome::NoMatch);
+                }
+                text.to_string()
+            }
         }
-        cached.to_string()
     } else {
         let mut file = File::options()
             .read(true)
@@ -1229,39 +978,34 @@ fn scan_file(entry: &Entry, params: &StreamSearchParams<'_>) -> Result<ScanOutco
                 "A file changed while searching. Restart without cursor.",
             ));
         }
-        let mut bytes = Vec::with_capacity(metadata.len().min(crate::FILE_BYTES_MAX) as usize);
-        file.by_ref()
-            .take(crate::FILE_BYTES_MAX + 1)
-            .read_to_end(&mut bytes)
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
+        file.read_to_end(&mut bytes)
             .map_err(|error| search_file_error(entry, operational(error)))?;
-        if bytes.len() as u64 > crate::FILE_BYTES_MAX {
-            return Ok(ScanOutcome::Oversized);
-        }
-        if memchr::memchr(0, &bytes).is_some() {
+        let stats = parallel_io::scan_chunk_simd(&bytes);
+        if stats.has_nul || (!stats.is_ascii && std::str::from_utf8(&bytes).is_err()) {
+            if cache_enabled {
+                pending_cache.push((key, CachedSmallFile::Binary));
+            }
             return Ok(ScanOutcome::Binary);
+        }
+        let matched = matcher.is_match(&bytes);
+        if !matched {
+            if cache_enabled
+                && bytes.len() <= CONTENT_CACHE_FILE_MAX
+                && let Ok(text_str) = std::str::from_utf8(&bytes)
+            {
+                pending_cache.push((key, CachedSmallFile::Text(std::sync::Arc::from(text_str))));
+            }
+            return Ok(ScanOutcome::NoMatch);
         }
         let Ok(text) = String::from_utf8(bytes) else {
             return Ok(ScanOutcome::Binary);
         };
-        if text.len() <= CONTENT_CACHE_FILE_MAX
-            && let Ok(mut cache) = content_cache().write()
-        {
-            if cache.total_bytes + text.len() > CONTENT_CACHE_TOTAL_MAX {
-                cache.entries.clear();
-                cache.total_bytes = 0;
-            }
-            cache.total_bytes += text.len();
-            cache
-                .entries
-                .insert(key, std::sync::Arc::<str>::from(text.as_str()));
-        }
-        // SIMD whole-file prefilter: skip SHA-256 hashing and line splitting on non-matching files.
-        let has_match = match literal_prefilter {
-            Some(prefilter) => prefilter.is_match(text.as_bytes()),
-            None => matcher.is_match(&text),
-        };
-        if !has_match {
-            return Ok(ScanOutcome::NoMatch);
+        if cache_enabled && text.len() <= CONTENT_CACHE_FILE_MAX {
+            pending_cache.push((
+                key,
+                CachedSmallFile::Text(std::sync::Arc::from(text.as_str())),
+            ));
         }
         text
     };
@@ -1278,11 +1022,11 @@ fn push_search_match(
     fingerprint: &str,
     file_count: usize,
     file_index: usize,
-    total_lines: usize,
+    total_lines: u64,
     limit: usize,
     item: ContentMatch,
 ) -> Result<bool> {
-    let line_index = item.line as usize - 1;
+    let line_index = item.line - 1;
     let (next_file, next_line) = if line_index + 1 == total_lines {
         (file_index + 1, 0)
     } else {
@@ -1321,44 +1065,33 @@ fn push_search_match(
     Ok(false)
 }
 
-fn search_file_budget_bytes(metadata: &Metadata) -> u64 {
-    let len = metadata.len();
-    if len > crate::STREAM_FILE_BYTES_MAX {
-        // Oversized files only inspect an 8 KiB prefix; keep the 16 MiB weight
-        // so oversized directory pages paginate predictably.
-        crate::FILE_BYTES_MAX
-    } else {
-        len
-    }
-}
-
 pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
     validate(&request.query, request.limit)?;
     if request.context > 5 {
         return Err(Failure::new("invalid_context", "context must be 0..5"));
     }
-    let literal_prefilter = match request.mode {
-        SearchMode::Literal => Some(
+    let matcher = match request.mode {
+        SearchMode::Literal if request.case_sensitive => {
+            ByteMatcher::LiteralCs(Box::new(Finder::new(request.query.as_bytes())))
+        }
+        SearchMode::Literal => ByteMatcher::LiteralCi(
             AhoCorasickBuilder::new()
-                .ascii_case_insensitive(!request.case_sensitive)
+                .ascii_case_insensitive(true)
                 .build([request.query.as_str()])
                 .map_err(|error| Failure::new("invalid_query", error.to_string()))?,
         ),
-        SearchMode::Regex => None,
+        SearchMode::Regex => ByteMatcher::Regex(
+            BytesRegexBuilder::new(&request.query)
+                .case_insensitive(!request.case_sensitive)
+                .multi_line(true)
+                .crlf(true)
+                .size_limit(1024 * 1024)
+                .dfa_size_limit(2 * 1024 * 1024)
+                .nest_limit(64)
+                .build()
+                .map_err(|error| Failure::new("invalid_regex", error.to_string()))?,
+        ),
     };
-    let pattern = match request.mode {
-        SearchMode::Literal => regex::escape(&request.query),
-        SearchMode::Regex => request.query.clone(),
-    };
-    let matcher = RegexBuilder::new(&pattern)
-        .case_insensitive(!request.case_sensitive)
-        .multi_line(true)
-        .crlf(true)
-        .size_limit(1024 * 1024)
-        .dfa_size_limit(2 * 1024 * 1024)
-        .nest_limit(64)
-        .build()
-        .map_err(|error| Failure::new("invalid_regex", error.to_string()))?;
     let identity = serde_json::to_vec(&(
         "search",
         &request.query,
@@ -1380,137 +1113,138 @@ pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
         next_cursor: None,
         complete: false,
     };
-    let mut bytes = 0_u64;
     let mut cursor_file = position.file;
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get().min(8))
-        .unwrap_or(1);
-    const FRONTIER_BATCH: usize = 32;
+    let workers = parallel_io::worker_count();
+    let frontier_batch = (workers * 8).max(128);
 
     while cursor_file < inventory.files.len() {
-        let mut batch_end = cursor_file;
-        let mut batch_bytes = bytes;
-        while batch_end < inventory.files.len() && batch_end - cursor_file < FRONTIER_BATCH {
-            let file_bytes = search_file_budget_bytes(&inventory.files[batch_end].metadata);
-            if batch_bytes + file_bytes > PAGE_FILES_BYTES_MAX {
-                break;
-            }
-            batch_bytes += file_bytes;
-            batch_end += 1;
-        }
-        if batch_end == cursor_file {
-            page.next_cursor = Some(search_cursor(
-                &inventory.fingerprint,
-                cursor_file,
-                0,
-                &page.skipped,
-            ));
-            return Ok(page);
-        }
-        let slice = &inventory.files[cursor_file..batch_end];
         let remaining_limit = (request.limit as usize)
             .saturating_sub(page.matches.len())
             .max(1);
-        let base_params = StreamSearchParams {
-            start_line: 0,
-            literal_prefilter: literal_prefilter.as_ref(),
-            literal_query_len: request.query.len(),
-            matcher: &matcher,
-            context: request.context as usize,
-            max_matches: remaining_limit,
-        };
-        let params_for = |file_index: usize| StreamSearchParams {
-            start_line: if file_index == position.file {
-                position.line
+
+        // Large files (> 1 MiB) parallelize internally across ALL CPU cores via line-aligned slabs.
+        // Consecutive small files (<= 1 MiB) fan out across ALL CPU cores with work-stealing.
+        let (batch_end, frontier): (usize, Vec<Result<ScanOutcome>>) =
+            if inventory.files[cursor_file].metadata.len() > SLAB_BYTES as u64 {
+                let entry = &inventory.files[cursor_file];
+                let start_line = if cursor_file == position.file {
+                    position.line
+                } else {
+                    0
+                };
+                let outcome = parallel_io::search_file_parallel(
+                    &entry.path,
+                    &entry.metadata,
+                    start_line,
+                    &matcher,
+                    request.query.len(),
+                    request.context as usize,
+                    remaining_limit,
+                )
+                .map_err(|error| search_file_error(entry, error))
+                .map(|res| match res {
+                    ParallelFileOutcome::Binary => ScanOutcome::Binary,
+                    ParallelFileOutcome::NoMatch => ScanOutcome::NoMatch,
+                    ParallelFileOutcome::Matched(found) => ScanOutcome::ParallelMatched(found),
+                });
+                (cursor_file + 1, vec![outcome])
             } else {
-                0
-            },
-            ..base_params
-        };
-        // Parallel scan into a bounded reorder frontier, drained strictly in sorted path order.
-        let frontier: Vec<Result<ScanOutcome>> = if workers > 1 && slice.len() >= 4 {
-            let chunk_size = slice.len().div_ceil(workers);
-            std::thread::scope(|scope| {
-                let handles: Vec<_> = slice
-                    .chunks(chunk_size)
-                    .enumerate()
-                    .map(|(chunk_idx, chunk)| {
-                        let base_index = cursor_file + chunk_idx * chunk_size;
-                        let pos_file = position.file;
-                        let pos_line = position.line;
-                        scope.spawn(move || {
-                            chunk
-                                .iter()
-                                .enumerate()
-                                .map(|(offset, entry)| {
-                                    let file_index = base_index + offset;
-                                    let params = StreamSearchParams {
-                                        start_line: if file_index == pos_file {
-                                            pos_line
-                                        } else {
-                                            0
-                                        },
-                                        ..base_params
-                                    };
-                                    scan_file(entry, &params)
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                    })
-                    .collect();
-                let mut results = Vec::with_capacity(slice.len());
-                for handle in handles {
-                    match handle.join() {
-                        Ok(part) => results.extend(part),
-                        Err(_) => results.push(Err(Failure::new(
-                            "discovery_failed",
-                            "Search worker thread panicked",
-                        ))),
-                    }
+                let mut batch_end = cursor_file;
+                while batch_end < inventory.files.len()
+                    && batch_end - cursor_file < frontier_batch
+                    && inventory.files[batch_end].metadata.len() <= SLAB_BYTES as u64
+                {
+                    batch_end += 1;
                 }
-                results
-            })
-        } else {
-            slice
-                .iter()
-                .enumerate()
-                .map(|(offset, entry)| scan_file(entry, &params_for(cursor_file + offset)))
-                .collect()
-        };
+                let slice = &inventory.files[cursor_file..batch_end];
+                let results = if workers > 1 && slice.len() >= 4 {
+                    let thread_count = workers.min(slice.len());
+                    let next_idx = AtomicUsize::new(0);
+                    type SmallFileBucket = Mutex<(
+                        Vec<(usize, Result<ScanOutcome>)>,
+                        Vec<(FileKey, CachedSmallFile)>,
+                    )>;
+                    let buckets: Vec<SmallFileBucket> = (0..thread_count)
+                        .map(|_| Mutex::new((Vec::new(), Vec::new())))
+                        .collect();
+                    parallel_io::global_pool().run(thread_count, |worker_id| {
+                        let mut local_outcomes = Vec::new();
+                        let mut local_cache = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= slice.len() {
+                                break;
+                            }
+                            let outcome = scan_small_file(&slice[idx], &matcher, &mut local_cache);
+                            local_outcomes.push((idx, outcome));
+                        }
+                        if let Ok(mut bucket) = buckets[worker_id].lock() {
+                            *bucket = (local_outcomes, local_cache);
+                        }
+                    });
+                    let mut ordered: Vec<Option<Result<ScanOutcome>>> =
+                        (0..slice.len()).map(|_| None).collect();
+                    let mut pending_cache = Vec::new();
+                    for bucket in buckets {
+                        if let Ok((outcomes, mut cache_items)) = bucket.into_inner() {
+                            for (idx, outcome) in outcomes {
+                                ordered[idx] = Some(outcome);
+                            }
+                            pending_cache.append(&mut cache_items);
+                        }
+                    }
+                    merge_content_cache(pending_cache);
+                    ordered
+                        .into_iter()
+                        .map(|slot| {
+                            slot.unwrap_or_else(|| {
+                                Err(Failure::new(
+                                    "discovery_failed",
+                                    "Search worker thread failed to produce a result",
+                                ))
+                            })
+                        })
+                        .collect()
+                } else {
+                    let mut pending_cache = Vec::new();
+                    let results = slice
+                        .iter()
+                        .map(|entry| scan_small_file(entry, &matcher, &mut pending_cache))
+                        .collect();
+                    merge_content_cache(pending_cache);
+                    results
+                };
+                (batch_end, results)
+            };
 
         for (offset, outcome) in frontier.into_iter().enumerate() {
             let file_index = cursor_file + offset;
             let entry = &inventory.files[file_index];
-            bytes += search_file_budget_bytes(&entry.metadata);
             match outcome? {
                 ScanOutcome::Binary => {
                     page.skipped.binary += 1;
                     continue;
                 }
-                ScanOutcome::Oversized => {
-                    page.skipped.oversized += 1;
-                    continue;
-                }
                 ScanOutcome::NoMatch => {
                     if file_index == position.file
                         && position.line > 0
-                        && entry.metadata.len() <= crate::FILE_BYTES_MAX
+                        && entry.metadata.len() <= SLAB_BYTES as u64
                     {
                         let observed = text_snapshot(&entry.path)
                             .map_err(|error| search_file_error(entry, error))?;
                         if let Some(observed) = observed
-                            && position.line > crate::line_ranges(&observed.content).len()
+                            && position.line > crate::line_ranges(&observed.content).len() as u64
                         {
                             return Err(Failure::new("invalid_cursor", "Cursor line is past EOF"));
                         }
                     }
                     continue;
                 }
-                ScanOutcome::StreamMatched(observed) => {
+                ScanOutcome::ParallelMatched(observed) => {
                     for found in observed.matches {
                         let content = match found.content {
-                            StreamMatchContent::Text(text) => text,
-                            StreamMatchContent::TooLarge => {
+                            ParallelMatchContent::Text(text) => text,
+                            ParallelMatchContent::TooLarge => {
                                 return Err(Failure::new(
                                     "result_too_large",
                                     "A matching line/context exceeds 32 KiB. Reduce context or inspect that file separately.",
@@ -1520,9 +1254,9 @@ pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
                         let item = ContentMatch {
                             path: observed.path.clone(),
                             revision: observed.revision.clone(),
-                            line: found.line_index as u32 + 1,
-                            start_line: found.start_line_index as u32 + 1,
-                            end_line: found.end_line_index as u32 + 1,
+                            line: found.line_index + 1,
+                            start_line: found.start_line_index + 1,
+                            end_line: found.end_line_index + 1,
                             content,
                         };
                         if push_search_match(
@@ -1542,37 +1276,43 @@ pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
                 ScanOutcome::Matched(observed) => {
                     let lines = crate::line_ranges(&observed.content);
                     let start = if file_index == position.file {
-                        position.line
+                        position.line as usize
                     } else {
                         0
                     };
                     if start > lines.len() {
                         return Err(Failure::new("invalid_cursor", "Cursor line is past EOF"));
                     }
-                    // Match-first SIMD fast path for literal queries: jump straight to matching lines.
-                    let matching_lines: Vec<usize> = if let Some(ac) = literal_prefilter.as_ref() {
-                        let start_byte = if start < lines.len() {
-                            lines[start].start
-                        } else {
-                            observed.content.len()
-                        };
-                        let mut hits = Vec::new();
-                        let mut last_line: Option<usize> = None;
-                        for m in ac.find_iter(&observed.content.as_bytes()[start_byte..]) {
-                            let abs = start_byte + m.start();
-                            let line_idx = lines.partition_point(|r| r.end <= abs);
-                            if line_idx < lines.len() && last_line != Some(line_idx) {
+                    // Match-first SIMD fast path: jump straight to matching lines.
+                    let matching_lines: Vec<usize> = match &matcher {
+                        ByteMatcher::LiteralCs(_) | ByteMatcher::LiteralCi(_) => {
+                            let bytes = observed.content.as_bytes();
+                            let mut pos = if start < lines.len() {
+                                lines[start].start
+                            } else {
+                                bytes.len()
+                            };
+                            let mut hits = Vec::new();
+                            while pos < bytes.len() {
+                                let Some(found_at) = matcher.find_next(bytes, pos) else {
+                                    break;
+                                };
+                                let line_idx = lines.partition_point(|r| r.end <= found_at);
+                                if line_idx >= lines.len() {
+                                    break;
+                                }
                                 hits.push(line_idx);
-                                last_line = Some(line_idx);
+                                pos = lines[line_idx].end;
                             }
+                            hits
                         }
-                        hits
-                    } else {
-                        (start..lines.len())
+                        ByteMatcher::Regex(regex) => (start..lines.len())
                             .filter(|&line_index| {
-                                matcher.is_match(&observed.content[lines[line_index].clone()])
+                                regex.is_match(
+                                    observed.content[lines[line_index].clone()].as_bytes(),
+                                )
                             })
-                            .collect()
+                            .collect(),
                     };
                     for line_index in matching_lines {
                         let first = line_index.saturating_sub(request.context as usize);
@@ -1587,9 +1327,9 @@ pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
                         let item = ContentMatch {
                             path: observed.path.clone(),
                             revision: observed.revision.clone(),
-                            line: line_index as u32 + 1,
-                            start_line: first as u32 + 1,
-                            end_line: end as u32,
+                            line: line_index as u64 + 1,
+                            start_line: first as u64 + 1,
+                            end_line: end as u64,
                             content: content.to_owned(),
                         };
                         if push_search_match(
@@ -1597,7 +1337,7 @@ pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
                             &inventory.fingerprint,
                             inventory.files.len(),
                             file_index,
-                            lines.len(),
+                            lines.len() as u64,
                             request.limit as usize,
                             item,
                         )? {

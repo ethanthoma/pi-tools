@@ -1,5 +1,4 @@
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::fs::{self, File, Metadata};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, chown};
@@ -8,17 +7,11 @@ use std::time::Duration;
 use xattr::FileExt;
 
 mod discovery;
+mod parallel_io;
 mod patch;
 
-pub(crate) const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
-pub(crate) const STREAM_FILE_BYTES_MAX: u64 = 128 * 1024 * 1024;
-const REQUEST_BYTES_MAX: u64 = 2 * FILE_BYTES_MAX;
 const OUTPUT_BYTES_MAX: usize = 32 * 1024;
 const WINDOW_LINES_MAX: u32 = 1000;
-const STREAM_CHUNK_BYTES: usize = 64 * 1024;
-
-const _: () = assert!(STREAM_FILE_BYTES_MAX >= FILE_BYTES_MAX);
-const _: () = assert!(STREAM_FILE_BYTES_MAX <= u32::MAX as u64);
 
 #[derive(Debug, Deserialize)]
 struct Envelope {
@@ -38,33 +31,13 @@ fn serve() {
     let mut line = Vec::new();
     loop {
         line.clear();
-        let read = match reader
-            .by_ref()
-            .take(REQUEST_BYTES_MAX + 1)
-            .read_until(b'\n', &mut line)
-        {
+        match reader.read_until(b'\n', &mut line) {
             Ok(0) => break,
-            Ok(bytes) => bytes,
+            Ok(_) => {}
             Err(error) => {
                 eprintln!("pi-files: {error}");
                 std::process::exit(1);
             }
-        };
-        if read as u64 > REQUEST_BYTES_MAX {
-            let reply = Reply {
-                id: 0,
-                response: Response::Error(Failure::new(
-                    "request_too_large",
-                    "Request exceeds 32 MiB",
-                )),
-            };
-            if serde_json::to_writer(&mut stdout, &reply).is_err()
-                || stdout.write_all(b"\n").is_err()
-                || stdout.flush().is_err()
-            {
-                std::process::exit(1);
-            }
-            std::process::exit(1);
         }
         let reply = match serde_json::from_slice::<Envelope>(&line) {
             Ok(envelope) => Reply {
@@ -97,6 +70,7 @@ fn main() {
         serve();
         return;
     }
+    parallel_io::disable_caches();
     let response = match read_request().and_then(execute) {
         Ok(response) => response,
         Err(error) => Response::Error(error),
@@ -115,7 +89,7 @@ enum Request {
         #[serde(default)]
         mode: ReadMode,
         #[serde(default = "one")]
-        offset: u32,
+        offset: u64,
         #[serde(default = "window_lines_default")]
         limit: u32,
         #[serde(default = "output_bytes_default")]
@@ -147,12 +121,12 @@ enum ReadMode {
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
 enum Change {
     Replace {
-        start_line: u32,
-        end_line: u32,
+        start_line: u64,
+        end_line: u64,
         content: String,
     },
     InsertBefore {
-        line: u32,
+        line: u64,
         content: String,
     },
 }
@@ -164,10 +138,10 @@ enum Response {
         path: PathBuf,
         revision: String,
         content: String,
-        start_line: u32,
-        end_line: Option<u32>,
-        total_lines: u32,
-        next_line: Option<u32>,
+        start_line: u64,
+        end_line: Option<u64>,
+        total_lines: u64,
+        next_line: Option<u64>,
         complete: bool,
     },
     Edited {
@@ -223,7 +197,7 @@ fn operational(error: io::Error) -> Failure {
     Failure::new(kind, error.to_string())
 }
 
-fn one() -> u32 {
+fn one() -> u64 {
     1
 }
 
@@ -237,13 +211,7 @@ fn output_bytes_default() -> usize {
 
 fn read_request() -> Result<Request> {
     let mut bytes = Vec::new();
-    io::stdin()
-        .take(REQUEST_BYTES_MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(operational)?;
-    if bytes.len() as u64 > REQUEST_BYTES_MAX {
-        return Err(Failure::new("request_too_large", "Request exceeds 32 MiB"));
-    }
+    io::stdin().read_to_end(&mut bytes).map_err(operational)?;
     serde_json::from_slice(&bytes)
         .map_err(|error| Failure::new("invalid_request", error.to_string()))
 }
@@ -279,72 +247,8 @@ struct Snapshot {
     file: File,
 }
 
-pub(crate) fn revision_digest(path: &Path) -> Sha256 {
-    let mut digest = Sha256::new();
-    digest.update(path.as_os_str().as_encoded_bytes());
-    digest.update([0]);
-    digest
-}
-
-pub(crate) fn finalize_revision(digest: Sha256) -> String {
-    format!("sha256:{:x}", digest.finalize())
-}
-
 fn revision(path: &Path, content: &str) -> String {
-    let mut digest = revision_digest(path);
-    digest.update(content.as_bytes());
-    finalize_revision(digest)
-}
-
-#[derive(Default)]
-pub(crate) struct Utf8StreamValidator {
-    pending: [u8; 4],
-    pending_len: usize,
-}
-
-impl Utf8StreamValidator {
-    pub(crate) fn push(&mut self, bytes: &[u8]) -> bool {
-        if memchr::memchr(0, bytes).is_some() {
-            return false;
-        }
-        let mut rest = bytes;
-        if self.pending_len > 0 {
-            while !rest.is_empty() {
-                debug_assert!(self.pending_len < 4);
-                self.pending[self.pending_len] = rest[0];
-                self.pending_len += 1;
-                rest = &rest[1..];
-                match std::str::from_utf8(&self.pending[..self.pending_len]) {
-                    Ok(_) => {
-                        self.pending_len = 0;
-                        break;
-                    }
-                    Err(error) if error.error_len().is_some() => return false,
-                    Err(_) => {}
-                }
-            }
-            if self.pending_len > 0 {
-                return true;
-            }
-        }
-        match std::str::from_utf8(rest) {
-            Ok(_) => true,
-            Err(error) => {
-                if error.error_len().is_some() {
-                    return false;
-                }
-                let tail = &rest[error.valid_up_to()..];
-                debug_assert!(tail.len() < 4);
-                self.pending[..tail.len()].copy_from_slice(tail);
-                self.pending_len = tail.len();
-                true
-            }
-        }
-    }
-
-    pub(crate) fn finish(&self) -> bool {
-        self.pending_len == 0
-    }
+    parallel_io::revision_bytes(path, content.as_bytes())
 }
 
 fn open_regular_file(path: &Path) -> Result<(PathBuf, File, Metadata)> {
@@ -379,23 +283,10 @@ fn text_snapshot_from_open(
     file: File,
     metadata: Metadata,
 ) -> Result<Option<Snapshot>> {
-    if metadata.len() > FILE_BYTES_MAX {
-        return Err(Failure::new(
-            "file_too_large",
-            "File exceeds the 16 MiB snapshot limit",
-        ));
-    }
-    let mut bytes = Vec::new();
-    (&file)
-        .take(FILE_BYTES_MAX + 1)
-        .read_to_end(&mut bytes)
-        .map_err(operational)?;
-    if bytes.len() as u64 > FILE_BYTES_MAX {
-        return Err(Failure::new(
-            "file_too_large",
-            "File grew beyond the 16 MiB snapshot limit",
-        ));
-    }
+    let expected_len = usize::try_from(metadata.len())
+        .map_err(|_| Failure::new("io_error", "File size exceeds addressable memory"))?;
+    let mut bytes = Vec::with_capacity(expected_len);
+    (&file).read_to_end(&mut bytes).map_err(operational)?;
     let current_metadata = fs::metadata(&path).map_err(operational)?;
     if !same_file_state(&metadata, &current_metadata) {
         return Err(Failure::new(
@@ -403,9 +294,13 @@ fn text_snapshot_from_open(
             "File changed during the read. Retry the read.",
         ));
     }
+    let stats = parallel_io::scan_chunk_simd(&bytes);
+    if stats.has_nul {
+        return Ok(None);
+    }
     let content = match String::from_utf8(bytes) {
-        Ok(content) if !content.contains('\0') => content,
-        Ok(_) | Err(_) => return Ok(None),
+        Ok(content) => content,
+        Err(_) => return Ok(None),
     };
     let revision = revision(&path, &content);
     Ok(Some(Snapshot {
@@ -441,7 +336,7 @@ fn line_ranges(content: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-fn read_budget_hint(size: usize, fallback: &str) -> String {
+pub(crate) fn read_budget_hint(size: usize, fallback: &str) -> String {
     if size <= OUTPUT_BYTES_MAX {
         format!("Retry with max_bytes={size}.")
     } else {
@@ -449,197 +344,10 @@ fn read_budget_hint(size: usize, fallback: &str) -> String {
     }
 }
 
-fn read_window_streaming(
-    path: PathBuf,
-    mut file: File,
-    metadata: Metadata,
-    offset: u32,
-    limit: u32,
-    max_bytes: usize,
-) -> Result<Response> {
-    if max_bytes == 0 || max_bytes > OUTPUT_BYTES_MAX {
-        return Err(Failure::new("invalid_budget", "max_bytes must be 1..32768"));
-    }
-    if offset == 0 || limit == 0 || limit > WINDOW_LINES_MAX {
-        return Err(Failure::new(
-            "invalid_range",
-            "offset must be positive and limit must be 1..1000",
-        ));
-    }
-    if metadata.len() > STREAM_FILE_BYTES_MAX {
-        return Err(Failure::new(
-            "file_too_large",
-            "File exceeds the 128 MiB streaming limit",
-        ));
-    }
-    let mut digest = revision_digest(&path);
-    let mut utf8 = Utf8StreamValidator::default();
-    let mut chunk_buffer = [0_u8; STREAM_CHUNK_BYTES];
-    let mut total_bytes = 0_u64;
-    let mut total_lines = 0_u64;
-    let mut current_line = 1_u64;
-    let mut current_line_len = 0_usize;
-    let mut line_buffer = Vec::new();
-    let mut window_bytes = Vec::new();
-    let mut captured_lines = 0_u32;
-    let mut window_closed = false;
-    let mut first_line_too_large: Option<usize> = None;
-    let offset_u64 = u64::from(offset);
-
-    let finish_line = |current_line: &mut u64,
-                       current_line_len: &mut usize,
-                       total_lines: &mut u64,
-                       line_buffer: &mut Vec<u8>,
-                       window_bytes: &mut Vec<u8>,
-                       captured_lines: &mut u32,
-                       window_closed: &mut bool,
-                       first_line_too_large: &mut Option<usize>| {
-        if *current_line == offset_u64 && *current_line_len > max_bytes {
-            *first_line_too_large = Some(*current_line_len);
-            *window_closed = true;
-        } else if !*window_closed && *current_line >= offset_u64 && *captured_lines < limit {
-            if window_bytes.len() + *current_line_len <= max_bytes {
-                debug_assert_eq!(line_buffer.len(), *current_line_len);
-                window_bytes.extend_from_slice(line_buffer);
-                *captured_lines += 1;
-                if *captured_lines == limit {
-                    *window_closed = true;
-                }
-            } else {
-                *window_closed = true;
-            }
-        }
-        line_buffer.clear();
-        *current_line_len = 0;
-        *total_lines += 1;
-        *current_line += 1;
-    };
-
-    loop {
-        let count = file.read(&mut chunk_buffer).map_err(operational)?;
-        if count == 0 {
-            break;
-        }
-        total_bytes += count as u64;
-        if total_bytes > STREAM_FILE_BYTES_MAX {
-            return Err(Failure::new(
-                "file_too_large",
-                "File grew beyond the 128 MiB streaming limit",
-            ));
-        }
-        let chunk = &chunk_buffer[..count];
-        if !utf8.push(chunk) {
-            return Err(Failure::new(
-                "unsupported_encoding",
-                "File is not NUL-free UTF-8 text",
-            ));
-        }
-        digest.update(chunk);
-
-        let mut position = 0_usize;
-        for newline in memchr::memchr_iter(b'\n', chunk) {
-            let segment = &chunk[position..=newline];
-            if !window_closed && current_line >= offset_u64 {
-                if current_line_len == line_buffer.len()
-                    && line_buffer.len() + segment.len() <= max_bytes
-                {
-                    line_buffer.extend_from_slice(segment);
-                } else {
-                    line_buffer.clear();
-                }
-            }
-            current_line_len += segment.len();
-            finish_line(
-                &mut current_line,
-                &mut current_line_len,
-                &mut total_lines,
-                &mut line_buffer,
-                &mut window_bytes,
-                &mut captured_lines,
-                &mut window_closed,
-                &mut first_line_too_large,
-            );
-            position = newline + 1;
-        }
-        if position < chunk.len() {
-            let tail = &chunk[position..];
-            if !window_closed && current_line >= offset_u64 {
-                if current_line_len == line_buffer.len()
-                    && line_buffer.len() + tail.len() <= max_bytes
-                {
-                    line_buffer.extend_from_slice(tail);
-                } else {
-                    line_buffer.clear();
-                }
-            }
-            current_line_len += tail.len();
-        }
-    }
-
-    if !utf8.finish() {
-        return Err(Failure::new(
-            "unsupported_encoding",
-            "File is not NUL-free UTF-8 text",
-        ));
-    }
-    if current_line_len > 0 {
-        finish_line(
-            &mut current_line,
-            &mut current_line_len,
-            &mut total_lines,
-            &mut line_buffer,
-            &mut window_bytes,
-            &mut captured_lines,
-            &mut window_closed,
-            &mut first_line_too_large,
-        );
-    }
-    let current_metadata = fs::metadata(&path).map_err(operational)?;
-    if !same_file_state(&metadata, &current_metadata) {
-        return Err(Failure::new(
-            "file_changed",
-            "File changed during the read. Retry the read.",
-        ));
-    }
-    debug_assert!(total_lines <= STREAM_FILE_BYTES_MAX);
-    let total_lines = total_lines as u32;
-    if let Some(size) = first_line_too_large {
-        let hint = read_budget_hint(size, "Use a command to extract part of this line.");
-        return Err(Failure::new(
-            "line_too_large",
-            format!("Line {offset} is {size} bytes, exceeding max_bytes={max_bytes}. {hint}"),
-        ));
-    }
-    if offset_u64 > u64::from(total_lines) + 1 {
-        return Err(Failure::new(
-            "invalid_range",
-            format!(
-                "offset is past EOF. File has {total_lines} lines, EOF is {}.",
-                total_lines + 1
-            ),
-        ));
-    }
-    let content = String::from_utf8(window_bytes)
-        .map_err(|_| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))?;
-    debug_assert!(content.len() <= max_bytes);
-    let end = (offset - 1) + captured_lines;
-    debug_assert!(end <= total_lines);
-    Ok(Response::Read {
-        path,
-        revision: finalize_revision(digest),
-        content,
-        start_line: offset,
-        end_line: (captured_lines > 0).then_some(end),
-        total_lines,
-        next_line: (end < total_lines).then_some(end + 1),
-        complete: offset == 1 && end == total_lines,
-    })
-}
-
 fn read_file(
     path: &Path,
     mode: ReadMode,
-    offset: u32,
+    offset: u64,
     limit: u32,
     max_bytes: usize,
 ) -> Result<Response> {
@@ -647,23 +355,44 @@ fn read_file(
         return Err(Failure::new("invalid_budget", "max_bytes must be 1..32768"));
     }
     let (canonical_path, file, metadata) = open_regular_file(path)?;
-    if metadata.len() > FILE_BYTES_MAX {
-        return match mode {
-            ReadMode::Window => {
-                read_window_streaming(canonical_path, file, metadata, offset, limit, max_bytes)
-            }
-            ReadMode::Complete => {
-                let size = metadata.len();
-                let hint = read_budget_hint(
-                    usize::try_from(size).unwrap_or(usize::MAX),
-                    "Use window mode for text or select fields with jq for JSON.",
-                );
-                Err(Failure::new(
-                    "read_too_large",
-                    format!("File is {size} bytes, exceeding max_bytes={max_bytes}. {hint}"),
-                ))
-            }
-        };
+    if matches!(mode, ReadMode::Complete) && metadata.len() > max_bytes as u64 {
+        let size = metadata.len();
+        let hint = read_budget_hint(
+            usize::try_from(size).unwrap_or(usize::MAX),
+            "Use window mode for text or select fields with jq for JSON.",
+        );
+        return Err(Failure::new(
+            "read_too_large",
+            format!("File is {size} bytes, exceeding max_bytes={max_bytes}. {hint}"),
+        ));
+    }
+    if matches!(mode, ReadMode::Window) {
+        if offset == 0 || limit == 0 || limit > WINDOW_LINES_MAX {
+            return Err(Failure::new(
+                "invalid_range",
+                "offset must be positive and limit must be 1..1000",
+            ));
+        }
+        if metadata.len() > parallel_io::SLAB_BYTES as u64 {
+            let window = parallel_io::read_window_indexed(
+                &canonical_path,
+                &file,
+                &metadata,
+                offset,
+                limit,
+                max_bytes,
+            )?;
+            return Ok(Response::Read {
+                path: canonical_path,
+                revision: window.revision,
+                content: window.content,
+                start_line: window.start_line,
+                end_line: window.end_line,
+                total_lines: window.total_lines,
+                next_line: window.next_line,
+                complete: window.complete,
+            });
+        }
     }
     let snapshot = text_snapshot_from_open(canonical_path, file, metadata)?
         .ok_or_else(|| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))?;
@@ -679,16 +408,10 @@ fn read_file(
         ));
     }
     let lines = line_ranges(&snapshot.content);
-    let total_lines = lines.len() as u32;
+    let total_lines = lines.len() as u64;
     let (start, end) = match mode {
         ReadMode::Complete => (0, lines.len()),
         ReadMode::Window => {
-            if offset == 0 || limit == 0 || limit > WINDOW_LINES_MAX {
-                return Err(Failure::new(
-                    "invalid_range",
-                    "offset must be positive and limit must be 1..1000",
-                ));
-            }
             let start = (offset - 1) as usize;
             if start > lines.len() {
                 return Err(Failure::new(
@@ -737,10 +460,10 @@ fn read_file(
         path: snapshot.path,
         revision: snapshot.revision,
         content: snapshot.content[byte_start..byte_end].to_owned(),
-        start_line: start as u32 + 1,
-        end_line: (end > start).then_some(end as u32),
+        start_line: start as u64 + 1,
+        end_line: (end > start).then_some(end as u64),
         total_lines,
-        next_line: (end < lines.len()).then_some(end as u32 + 1),
+        next_line: (end < lines.len()).then_some(end as u64 + 1),
         complete: start == 0 && end == lines.len(),
     })
 }
@@ -759,15 +482,15 @@ fn apply_changes(content: &str, changes: &[Change]) -> Result<String> {
         ));
     }
     let lines = line_ranges(content);
-    let boundary = |line: u32| -> Result<usize> {
-        if line == 0 || line as usize > lines.len() + 1 {
+    let boundary = |line: u64| -> Result<usize> {
+        if line == 0 || line > (lines.len() as u64) + 1 {
             return Err(Failure::new(
                 "invalid_range",
                 format!("Line {line} is outside 1..{}", lines.len() + 1),
             ));
         }
         Ok(lines
-            .get(line as usize - 1)
+            .get((line - 1) as usize)
             .map_or(content.len(), |range| range.start))
     };
     let mut replacements = Vec::with_capacity(changes.len());
@@ -778,7 +501,7 @@ fn apply_changes(content: &str, changes: &[Change]) -> Result<String> {
                 end_line,
                 content,
             } => {
-                if start_line > end_line || *end_line as usize > lines.len() {
+                if start_line > end_line || *end_line > lines.len() as u64 {
                     return Err(Failure::new(
                         "invalid_range",
                         "Replacement must name existing inclusive lines",
@@ -822,19 +545,12 @@ fn apply_changes(content: &str, changes: &[Change]) -> Result<String> {
             ));
         }
     }
-    let mut output = String::new();
+    let mut output = String::with_capacity(content.len());
     let mut cursor = 0;
     for replacement in replacements {
-        let size = output.len() + replacement.start - cursor + replacement.content.len();
-        if size as u64 > FILE_BYTES_MAX {
-            return Err(Failure::new("file_too_large", "Edited file exceeds 16 MiB"));
-        }
         output.push_str(&content[cursor..replacement.start]);
         output.push_str(replacement.content);
         cursor = replacement.end;
-    }
-    if (output.len() + content.len() - cursor) as u64 > FILE_BYTES_MAX {
-        return Err(Failure::new("file_too_large", "Edited file exceeds 16 MiB"));
     }
     output.push_str(&content[cursor..]);
     Ok(output)
@@ -959,10 +675,10 @@ fn edit_file(path: &Path, expected_revision: &str, changes: &[Change]) -> Result
 }
 
 fn create_file(path: &Path, content: &str) -> Result<Response> {
-    if content.len() as u64 > FILE_BYTES_MAX || content.contains('\0') {
+    if content.contains('\0') {
         return Err(Failure::new(
             "invalid_content",
-            "New file must be NUL-free UTF-8, at most 16 MiB",
+            "New file must be NUL-free UTF-8",
         ));
     }
     let name = path

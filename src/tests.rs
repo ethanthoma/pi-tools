@@ -11,7 +11,7 @@ fn line_edits_agree_with_slice_reference() -> TestResult {
             for replacement in ["", "new\n", "λ\r\n"] {
                 if !replacement.is_empty() {
                     let changes = [Change::InsertBefore {
-                        line: start as u32 + 1,
+                        line: start as u64 + 1,
                         content: replacement.to_owned(),
                     }];
                     let expected = format!(
@@ -24,8 +24,8 @@ fn line_edits_agree_with_slice_reference() -> TestResult {
                 }
                 for end in start + 1..=lines.len() {
                     let changes = [Change::Replace {
-                        start_line: start as u32 + 1,
-                        end_line: end as u32,
+                        start_line: start as u64 + 1,
+                        end_line: end as u64,
                         content: replacement.to_owned(),
                     }];
                     let expected = format!(
@@ -72,7 +72,7 @@ fn check_read_contract(source: &str, limit: u32, budget: usize) -> TestResult {
     let path = directory.path().join("data");
     fs::write(&path, source)?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
-    let mut offset = 1;
+    let mut offset = 1_u64;
     let mut assembled = String::new();
     loop {
         let start = (offset - 1) as usize;
@@ -108,7 +108,7 @@ fn check_read_contract(source: &str, limit: u32, budget: usize) -> TestResult {
             assert_eq!(assembled, source);
             break;
         };
-        assert!(next > offset && next as usize <= lines.len());
+        assert!(next > offset && next <= lines.len() as u64);
         offset = next;
     }
     for max_bytes in [budget, source.len().clamp(1, OUTPUT_BYTES_MAX)] {
@@ -329,6 +329,34 @@ fn operational_failure_leaves_original_and_no_temporary_files() -> TestResult {
 }
 
 #[hegel::test]
+fn simd_scanner_and_utf8_boundaries_match_reference(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+
+    let bytes = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(512));
+    let stats = parallel_io::scan_chunk_simd(&bytes);
+    assert_eq!(stats.has_nul, bytes.contains(&0));
+    assert_eq!(stats.is_ascii, bytes.is_ascii());
+    assert_eq!(
+        stats.newlines,
+        bytes.iter().filter(|&&b| b == b'\n').count() as u64
+    );
+
+    let split = tc.draw(gs::integers::<usize>().min_value(0).max_value(bytes.len()));
+    let (left, right) = bytes.split_at(split);
+    let left_stats = parallel_io::scan_chunk_simd(left);
+    let right_stats = parallel_io::scan_chunk_simd(right);
+    let parallel_valid = match (
+        parallel_io::validate_slab_utf8(left, left_stats),
+        parallel_io::validate_slab_utf8(right, right_stats),
+    ) {
+        (Some(a), Some(b)) => parallel_io::verify_utf8_boundaries(&[a, b]),
+        _ => false,
+    };
+    let reference_valid = !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok();
+    assert_eq!(parallel_valid, reference_valid);
+}
+
+#[hegel::test]
 fn streaming_read_matches_snapshot_read(tc: hegel::TestCase) {
     use hegel::generators as gs;
 
@@ -341,9 +369,9 @@ fn streaming_read_matches_snapshot_read(tc: hegel::TestCase) {
     }
     let lines = line_ranges(&source);
     let offset = tc.draw(
-        gs::integers::<u32>()
+        gs::integers::<u64>()
             .min_value(1)
-            .max_value((lines.len() as u32) + 2),
+            .max_value((lines.len() as u64) + 2),
     );
     let limit = tc.draw(gs::integers::<u32>().min_value(1).max_value(16));
     let max_bytes = tc.draw(
@@ -358,7 +386,18 @@ fn streaming_read_matches_snapshot_read(tc: hegel::TestCase) {
     let expected = read_file(&path, ReadMode::Window, offset, limit, max_bytes);
     let (canonical, file, metadata) =
         open_regular_file(&path).unwrap_or_else(|error| panic!("{error}"));
-    let actual = read_window_streaming(canonical, file, metadata, offset, limit, max_bytes);
+    let actual =
+        parallel_io::read_window_indexed(&canonical, &file, &metadata, offset, limit, max_bytes)
+            .map(|window| Response::Read {
+                path: canonical,
+                revision: window.revision,
+                content: window.content,
+                start_line: window.start_line,
+                end_line: window.end_line,
+                total_lines: window.total_lines,
+                next_line: window.next_line,
+                complete: window.complete,
+            });
 
     match (expected, actual) {
         (Ok(expected), Ok(actual)) => {
@@ -372,44 +411,71 @@ fn streaming_read_matches_snapshot_read(tc: hegel::TestCase) {
             assert_eq!(actual.error, expected.error);
             assert_eq!(actual.message, expected.message);
         }
-        (expected, actual) => panic!("streaming diverged: expected={expected:?} actual={actual:?}"),
+        (expected, actual) => {
+            panic!("indexed read diverged: expected={expected:?} actual={actual:?}")
+        }
     }
 }
 
 #[test]
-fn streaming_read_handles_files_above_snapshot_limit() -> TestResult {
+fn streaming_read_handles_multi_slab_files_and_cache_hits() -> TestResult {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("huge.il");
     let line = format!("{}λ\n", "a".repeat(62));
-    let repeat_count = (FILE_BYTES_MAX as usize / line.len()) + 16;
+    let repeat_count = (parallel_io::SLAB_BYTES * 3 / line.len()) + 32;
     {
         let mut file = File::create(&path)?;
         for _ in 0..repeat_count {
             file.write_all(line.as_bytes())?;
         }
     }
-    assert!(fs::metadata(&path)?.len() > FILE_BYTES_MAX);
-    let target_offset = (repeat_count - 2) as u32;
-    let Response::Read {
-        content,
-        revision,
-        start_line,
-        end_line,
-        total_lines,
-        next_line,
-        complete,
-        ..
-    } = read_file(&path, ReadMode::Window, target_offset, 2, OUTPUT_BYTES_MAX)?
+    assert!(fs::metadata(&path)?.len() > (parallel_io::SLAB_BYTES * 2) as u64);
+    let target_offset = (repeat_count - 2) as u64;
+    // Cold parallel indexed read + warm cached read must agree identically.
+    let mut rev = String::new();
+    for _ in 0..2 {
+        let Response::Read {
+            content,
+            revision,
+            start_line,
+            end_line,
+            total_lines,
+            next_line,
+            complete,
+            ..
+        } = read_file(&path, ReadMode::Window, target_offset, 2, OUTPUT_BYTES_MAX)?
+        else {
+            return Err("Expected indexed read".into());
+        };
+        assert_eq!(start_line, target_offset);
+        assert_eq!(end_line, Some(target_offset + 1));
+        assert_eq!(total_lines, repeat_count as u64);
+        assert_eq!(next_line, Some(repeat_count as u64));
+        assert!(!complete);
+        assert_eq!(content, format!("{line}{line}"));
+        assert!(revision.starts_with("sha256:"));
+        rev = revision;
+    }
+    // Edit using the Merkle revision returned by parallel indexed read.
+    let Response::Edited { changed, .. } = edit_file(
+        &path,
+        &rev,
+        &[Change::Replace {
+            start_line: target_offset,
+            end_line: target_offset,
+            content: "patched\n".into(),
+        }],
+    )?
     else {
-        return Err("Expected streaming read".into());
+        return Err("Expected edit".into());
     };
-    assert_eq!(start_line, target_offset);
-    assert_eq!(end_line, Some(target_offset + 1));
-    assert_eq!(total_lines, repeat_count as u32);
-    assert_eq!(next_line, Some(repeat_count as u32));
-    assert!(!complete);
-    assert_eq!(content, format!("{line}{line}"));
-    assert!(revision.starts_with("sha256:"));
+    assert!(changed);
+    let Response::Read { content, .. } =
+        read_file(&path, ReadMode::Window, target_offset, 2, OUTPUT_BYTES_MAX)?
+    else {
+        return Err("Expected post-edit read".into());
+    };
+    assert_eq!(content, format!("patched\n{line}"));
     assert_eq!(
         read_file(&path, ReadMode::Complete, 1, 1, OUTPUT_BYTES_MAX)
             .err()

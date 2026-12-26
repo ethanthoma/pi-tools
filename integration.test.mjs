@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -372,7 +372,7 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 			),
 		);
 
-		// Pure shell file inspection is blocked; real shell commands and virtual/oversized paths pass.
+		// Pure shell file inspection is blocked; real shell commands and virtual paths pass.
 		const blocked_batch = await runner.emitToolCall({
 			type: "tool_call",
 			toolName: "bash",
@@ -384,10 +384,6 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 		assert.equal(blocked_batch?.block, true);
 		assert.ok(blocked_batch?.reason?.includes("codemode"));
 
-		const huge_path = join(cwd, "huge.log");
-		await writeFile(huge_path, "header\n");
-		await truncate(huge_path, 128 * 1024 * 1024 + 1);
-
 		for (const allowed_command of [
 			"git log -5 | grep feat",
 			`sed -i 's/a/b/' ${join(cwd, "input.json")}`,
@@ -395,7 +391,6 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 			"cat /proc/cpuinfo | head -5",
 			`tail -f ${join(cwd, "large.txt")}`,
 			`find ${cwd} -name '*.tmp' -delete`,
-			`sed -n '1,5p' ${huge_path}`,
 		]) {
 			const decision = await runner.emitToolCall({
 				type: "tool_call",

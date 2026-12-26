@@ -8,10 +8,10 @@
 Fast native Rust tools and thin JSDoc-typed JavaScript extensions for the Pi
 coding agent, backed by persistent NDJSON workers:
 
-- **`read` / `edit` / `find` / `search` (`index.js`):** Exact-revision file
-  reads and line edits (never silently rebases stale edits), `inotify`-cached
-  fuzzy/glob `find`, and SIMD-prefiltered parallel `search` with a bounded
-  reorder frontier.
+- **`read` / `edit` / `find` / `search` (`index.js`):** Uncapped zero-copy
+  `mmap` reads and exact-revision line edits (never silently rebases stale
+  edits), parallel `inotify`-cached fuzzy/glob `find`, and all-core SIMD
+  parallel `search` with a bounded reorder frontier.
 - **`monitor` (`monitor.js`):** Durable, event-driven command supervision with
   literal/regex readiness and failure conditions, coalesced follow-up wakeups,
   and reload/crash recovery.

@@ -236,18 +236,11 @@ fn search_bounds_are_explicit_and_pagination_does_not_lose_matches() -> TestResu
     let directory = tempfile::tempdir()?;
     fs::write(directory.path().join("binary"), [0, 255])?;
     fs::write(directory.path().join("encoding"), [255, 254])?;
-    let large = directory.path().join("large");
-    fs::write(&large, vec![b'a'; 8192])?;
-    File::options()
-        .write(true)
-        .open(&large)?
-        .set_len(crate::STREAM_FILE_BYTES_MAX + 1)?;
     let page = search(search_request(directory.path(), "none"))?;
     assert_eq!(page.skipped.binary, 2);
-    assert_eq!(page.skipped.oversized, 1);
-    assert!(!page.complete);
+    assert_eq!(page.skipped.oversized, 0);
+    assert!(page.complete);
     assert!(page.next_cursor.is_none());
-    fs::remove_file(large)?;
     let lines = format!("hit {}\n", "x".repeat(600)).repeat(100);
     fs::write(directory.path().join("matches"), lines)?;
     let mut cursor = None;
@@ -283,26 +276,6 @@ fn search_bounds_are_explicit_and_pagination_does_not_lose_matches() -> TestResu
             "result_too_large"
         );
     }
-    let budget_directory = tempfile::tempdir()?;
-    for index in 0..9 {
-        let path = budget_directory.path().join(index.to_string());
-        fs::write(&path, vec![b'a'; 8192])?;
-        File::options()
-            .write(true)
-            .open(path)?
-            .set_len(crate::STREAM_FILE_BYTES_MAX + 1)?;
-    }
-    let page = search(search_request(budget_directory.path(), "none"))?;
-    assert!(page.matches.is_empty());
-    assert_eq!(page.skipped.oversized, 8);
-    assert!(page.next_cursor.is_some());
-    let mut request = search_request(budget_directory.path(), "none");
-    request.cursor = page.next_cursor;
-    let page = search(request)?;
-    assert!(page.matches.is_empty());
-    assert_eq!(page.skipped.oversized, 9);
-    assert!(page.next_cursor.is_none());
-    assert!(!page.complete);
     Ok(())
 }
 
@@ -400,7 +373,11 @@ fn streaming_search_matches_in_memory_search(tc: hegel::TestCase) {
     let regex_mode = tc.draw(gs::booleans());
     let case_sensitive = tc.draw(gs::booleans());
     let context = tc.draw(gs::integers::<u32>().min_value(0).max_value(5));
-    let start_line = tc.draw(gs::integers::<usize>().min_value(0).max_value(line_count));
+    let start_line = tc.draw(
+        gs::integers::<u64>()
+            .min_value(0)
+            .max_value(line_count as u64),
+    );
     let max_matches = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
 
     let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
@@ -408,75 +385,64 @@ fn streaming_search_matches_in_memory_search(tc: hegel::TestCase) {
     fs::write(&path, &source).unwrap_or_else(|error| panic!("{error}"));
     let canonical = fs::canonicalize(&path).unwrap_or_else(|error| panic!("{error}"));
     let metadata = fs::metadata(&canonical).unwrap_or_else(|error| panic!("{error}"));
-    let entry = Entry {
-        path: canonical.clone(),
-        relative: "sample.txt".into(),
-        metadata,
-    };
 
-    let literal_prefilter = if regex_mode {
-        None
+    let matcher = if regex_mode {
+        ByteMatcher::Regex(
+            BytesRegexBuilder::new(query)
+                .case_insensitive(!case_sensitive)
+                .multi_line(true)
+                .crlf(true)
+                .build()
+                .unwrap_or_else(|error| panic!("{error}")),
+        )
+    } else if case_sensitive {
+        ByteMatcher::LiteralCs(Box::new(Finder::new(query.as_bytes())))
     } else {
-        Some(
+        ByteMatcher::LiteralCi(
             AhoCorasickBuilder::new()
-                .ascii_case_insensitive(!case_sensitive)
+                .ascii_case_insensitive(true)
                 .build([query])
                 .unwrap_or_else(|error| panic!("{error}")),
         )
     };
-    let pattern = if regex_mode {
-        query.to_owned()
-    } else {
-        regex::escape(query)
-    };
-    let matcher = RegexBuilder::new(&pattern)
-        .case_insensitive(!case_sensitive)
-        .multi_line(true)
-        .crlf(true)
-        .build()
-        .unwrap_or_else(|error| panic!("{error}"));
-    let params = StreamSearchParams {
+
+    let outcome = parallel_io::search_file_parallel(
+        &canonical,
+        &metadata,
         start_line,
-        literal_prefilter: literal_prefilter.as_ref(),
-        literal_query_len: query.len(),
-        matcher: &matcher,
-        context: context as usize,
+        &matcher,
+        query.len(),
+        context as usize,
         max_matches,
-    };
-    let outcome = scan_large_file(&entry, &params).unwrap_or_else(|error| panic!("{error}"));
+    )
+    .unwrap_or_else(|error| panic!("{error}"));
 
     let all_ranges = crate::line_ranges(&source);
-    let expected_matches: Vec<(usize, usize, usize, String)> = (start_line..all_ranges.len())
-        .filter(|&idx| {
-            let line = &source[all_ranges[idx].clone()];
-            match &literal_prefilter {
-                Some(ac) => ac.is_match(line.as_bytes()),
-                None => matcher.is_match(line),
-            }
-        })
+    let expected_matches: Vec<(u64, u64, u64, String)> = (start_line as usize..all_ranges.len())
+        .filter(|&idx| matcher.is_match(source[all_ranges[idx].clone()].as_bytes()))
         .take(max_matches)
         .map(|idx| {
             let first = idx.saturating_sub(context as usize);
             let end = (idx + context as usize + 1).min(all_ranges.len());
             (
-                idx,
-                first,
-                end - 1,
+                idx as u64,
+                first as u64,
+                (end - 1) as u64,
                 source[all_ranges[first].start..all_ranges[end - 1].end].to_owned(),
             )
         })
         .collect();
 
     match outcome {
-        ScanOutcome::NoMatch => assert!(expected_matches.is_empty()),
-        ScanOutcome::StreamMatched(matched) => {
-            assert_eq!(matched.total_lines, all_ranges.len());
+        ParallelFileOutcome::NoMatch => assert!(expected_matches.is_empty()),
+        ParallelFileOutcome::Matched(matched) => {
+            assert_eq!(matched.total_lines, all_ranges.len() as u64);
             assert_eq!(matched.revision, crate::revision(&canonical, &source));
-            let actual: Vec<(usize, usize, usize, String)> = matched
+            let actual: Vec<(u64, u64, u64, String)> = matched
                 .matches
                 .into_iter()
                 .map(|item| {
-                    let StreamMatchContent::Text(text) = item.content else {
+                    let ParallelMatchContent::Text(text) = item.content else {
                         panic!("Unexpected TooLarge for small property sample");
                     };
                     (
@@ -489,39 +455,62 @@ fn streaming_search_matches_in_memory_search(tc: hegel::TestCase) {
                 .collect();
             assert_eq!(actual, expected_matches);
         }
-        _ => panic!("Unexpected non-text outcome for valid UTF-8 sample"),
+        ParallelFileOutcome::Binary => panic!("Unexpected Binary outcome for valid UTF-8 sample"),
     }
 }
 
 #[test]
-fn search_streams_files_above_snapshot_limit() -> TestResult {
+fn search_streams_multi_slab_files_with_pagination() -> TestResult {
     use std::io::Write;
 
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("dump.il");
     let filler = format!("{}\n", "x".repeat(1023));
-    let target_line_num = (crate::FILE_BYTES_MAX as usize / filler.len()) + 5;
+    let first_hit_line = (SLAB_BYTES / filler.len()) + 2;
+    let second_hit_line = (SLAB_BYTES * 2 / filler.len()) + 4;
+    let total_lines = second_hit_line + 10;
     {
         let mut file = File::create(&path)?;
-        for index in 1..=(target_line_num + 5) {
-            if index == target_line_num {
-                writeln!(file, "method HarmonyPatch_Target()")?;
+        for index in 1..=total_lines {
+            if index == first_hit_line || index == second_hit_line {
+                writeln!(file, "method HarmonyPatch_Target_{index}()")?;
             } else {
                 file.write_all(filler.as_bytes())?;
             }
         }
     }
-    assert!(fs::metadata(&path)?.len() > crate::FILE_BYTES_MAX);
-    let mut request = search_request(&path, "HarmonyPatch_Target");
-    request.context = 1;
-    let page = search(request)?;
-    assert!(page.complete);
-    assert_eq!(page.skipped.oversized, 0);
-    assert_eq!(page.matches.len(), 1);
-    assert_eq!(page.matches[0].line, target_line_num as u32);
-    assert_eq!(page.matches[0].start_line, target_line_num as u32 - 1);
-    assert_eq!(page.matches[0].end_line, target_line_num as u32 + 1);
-    assert!(page.matches[0].revision.starts_with("sha256:"));
+    assert!(fs::metadata(&path)?.len() > (SLAB_BYTES * 2) as u64);
+
+    let mut request = search_request(&path, "HarmonyPatch_Target_");
+    request.context = 2;
+    request.limit = 1;
+    let page1 = search(request)?;
+    assert!(!page1.complete);
+    assert_eq!(page1.skipped.oversized, 0);
+    assert_eq!(page1.matches.len(), 1);
+    assert_eq!(page1.matches[0].line, first_hit_line as u64);
+    assert_eq!(page1.matches[0].start_line, first_hit_line as u64 - 2);
+    assert_eq!(page1.matches[0].end_line, first_hit_line as u64 + 2);
+    assert!(page1.matches[0].revision.starts_with("sha256:"));
+
+    let mut request2 = search_request(&path, "HarmonyPatch_Target_");
+    request2.context = 2;
+    request2.limit = 1;
+    request2.cursor = page1.next_cursor;
+    let page2 = search(request2)?;
+    assert_eq!(page2.matches.len(), 1);
+    assert_eq!(page2.matches[0].line, second_hit_line as u64);
+    assert_eq!(page2.matches[0].revision, page1.matches[0].revision);
+    assert!(page2.next_cursor.is_some());
+
+    let mut request3 = search_request(&path, "HarmonyPatch_Target_");
+    request3.context = 2;
+    request3.limit = 1;
+    request3.cursor = page2.next_cursor;
+    let page3 = search(request3)?;
+    assert!(page3.matches.is_empty());
+    assert!(page3.complete);
+    assert!(page3.next_cursor.is_none());
     Ok(())
 }
 
