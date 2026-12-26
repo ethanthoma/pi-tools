@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -21,7 +21,7 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 	let session;
 	try {
 		const settingsManager = SettingsManager.inMemory({
-			defaultTools: ["read", "edit", "codemode"],
+			defaultTools: ["read", "bash", "edit", "codemode"],
 		});
 		const resourceLoader = new DefaultResourceLoader({
 			cwd,
@@ -337,6 +337,78 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 		const image = await call("read", { path: "pixel.png" });
 		assert.equal(image.structuredContent.type, "image");
 		assert.ok(image.content.some((item) => item.type === "image"));
+
+		// Single-file search root skips parent traversal.
+		const single_file_search = await call("search", {
+			query: "changed λ",
+			root: join(cwd, "-special.txt"),
+		});
+		assert.equal(single_file_search.isError, false);
+		assert.equal(single_file_search.structuredContent.matches.length, 1);
+		assert.equal(single_file_search.structuredContent.matches[0].line, 2);
+
+		// before_agent_start rewrites bash's prompt snippet so it stops advertising grep/find.
+		const prompt_options = {
+			selectedTools: ["read", "bash", "edit", "find", "search", "codemode"],
+			hiddenTools: [],
+			toolSnippets: {
+				bash: "Execute bash commands (ls, grep, find, etc.)",
+			},
+			toolGuidelines: {},
+			promptGuidelines: [],
+			appendSystemPrompt: "",
+			sections: {},
+			cwd,
+			contextFiles: [],
+			skills: [],
+		};
+		const before_start = await runner.emitBeforeAgentStart(
+			{ messageType: "user", prompt: "inspect files" },
+			prompt_options,
+		);
+		assert.ok(
+			!before_start.systemPromptOptions.toolSnippets.bash.includes(
+				"ls, grep, find",
+			),
+		);
+
+		// Pure shell file inspection is blocked; real shell commands and virtual/oversized paths pass.
+		const blocked_batch = await runner.emitToolCall({
+			type: "tool_call",
+			toolName: "bash",
+			toolCallId: "bash-inspect-1",
+			input: {
+				command: `sed -n '1,5p' ${join(cwd, "large.txt")}; grep -n 'changed' ${join(cwd, "-special.txt")} | head -10`,
+			},
+		});
+		assert.equal(blocked_batch?.block, true);
+		assert.ok(blocked_batch?.reason?.includes("codemode"));
+
+		const huge_path = join(cwd, "huge.log");
+		await writeFile(huge_path, "header\n");
+		await truncate(huge_path, 128 * 1024 * 1024 + 1);
+
+		for (const allowed_command of [
+			"git log -5 | grep feat",
+			`sed -i 's/a/b/' ${join(cwd, "input.json")}`,
+			`cat ${join(cwd, "input.json")} > ${join(cwd, "copy.json")}`,
+			"cat /proc/cpuinfo | head -5",
+			`tail -f ${join(cwd, "large.txt")}`,
+			`find ${cwd} -name '*.tmp' -delete`,
+			`sed -n '1,5p' ${huge_path}`,
+		]) {
+			const decision = await runner.emitToolCall({
+				type: "tool_call",
+				toolName: "bash",
+				toolCallId: `bash-allow-${allowed_command.length}`,
+				input: { command: allowed_command },
+			});
+			assert.notEqual(
+				decision?.block,
+				true,
+				`Should not block: ${allowed_command}`,
+			);
+		}
 	} finally {
 		session?.dispose();
 		await rm(cwd, { recursive: true, force: true });

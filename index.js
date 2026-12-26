@@ -1,3 +1,4 @@
+import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import {
@@ -7,6 +8,459 @@ import {
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { Worker } from "./worker.js";
+
+const STREAM_FILE_BYTES_MAX = 128 * 1024 * 1024;
+const PIPE_FILTER_COMMANDS = new Set([
+	"cut",
+	"egrep",
+	"fgrep",
+	"grep",
+	"head",
+	"nl",
+	"rg",
+	"sort",
+	"tail",
+	"uniq",
+	"wc",
+]);
+const GREP_VALUE_FLAGS = new Set([
+	"-A",
+	"-B",
+	"-C",
+	"-D",
+	"-T",
+	"-d",
+	"-e",
+	"-g",
+	"-m",
+	"-t",
+	"--after-context",
+	"--before-context",
+	"--color",
+	"--context",
+	"--devices",
+	"--directories",
+	"--exclude",
+	"--exclude-dir",
+	"--glob",
+	"--include",
+	"--label",
+	"--max-count",
+	"--max-depth",
+	"--regexp",
+	"--type",
+	"--type-not",
+]);
+const FIND_BLOCKED_ACTIONS = new Set([
+	"-delete",
+	"-exec",
+	"-execdir",
+	"-fls",
+	"-fprint",
+	"-fprint0",
+	"-fprintf",
+	"-ok",
+	"-okdir",
+	"-printf",
+]);
+const SED_PRINT_RANGE =
+	/^\s*(?:\d+(?:\s*,\s*(?:\d+|\$))?|\$)\s*p(?:\s*;\s*\d+\s*q)?\s*$/;
+
+/**
+ * Split a simple shell command into statements and pipe stages.
+ * Returns null for any complex shell syntax so legitimate commands fail open.
+ * @param {string} command
+ * @returns {string[][][] | null}
+ */
+function parse_simple_shell(command) {
+	/** @type {string[][][]} */
+	const statements = [];
+	/** @type {string[][]} */
+	let pipeline = [];
+	/** @type {string[]} */
+	let words = [];
+	let current = "";
+	let in_word = false;
+	/** @type {"" | "'" | '"'} */
+	let quote = "";
+
+	const flush_word = () => {
+		if (in_word) {
+			words.push(current);
+			current = "";
+			in_word = false;
+		}
+	};
+	const flush_stage = () => {
+		flush_word();
+		if (!words.length) return false;
+		pipeline.push(words);
+		words = [];
+		return true;
+	};
+	const flush_statement = () => {
+		flush_word();
+		if (words.length) {
+			pipeline.push(words);
+			words = [];
+		} else if (pipeline.length) {
+			return false;
+		}
+		if (pipeline.length) {
+			statements.push(pipeline);
+			pipeline = [];
+		}
+		return true;
+	};
+
+	for (let i = 0; i < command.length; i++) {
+		const ch = command[i];
+		const next = command[i + 1];
+		if (quote === "'") {
+			if (ch === "'") {
+				quote = "";
+			} else {
+				current += ch;
+			}
+			continue;
+		}
+		if (quote === '"') {
+			if (ch === '"') {
+				quote = "";
+			} else if (ch === "`" || (ch === "$" && next === "(")) {
+				return null;
+			} else if (ch === "\\" && next !== undefined) {
+				current += next;
+				i++;
+			} else {
+				current += ch;
+			}
+			continue;
+		}
+		if (ch === "'" || ch === '"') {
+			quote = ch;
+			in_word = true;
+			continue;
+		}
+		if (ch === "\\") {
+			if (next === undefined) return null;
+			if (next !== "\n") {
+				current += next;
+				in_word = true;
+			}
+			i++;
+			continue;
+		}
+		if (
+			ch === ">" ||
+			ch === "<" ||
+			ch === "`" ||
+			ch === "(" ||
+			ch === ")" ||
+			ch === "{" ||
+			ch === "}" ||
+			(ch === "$" && next === "(")
+		) {
+			return null;
+		}
+		if (ch === ";") {
+			if (!flush_statement()) return null;
+			continue;
+		}
+		if (ch === "\n") {
+			if (!flush_statement()) return null;
+			continue;
+		}
+		if (ch === "&") {
+			if (next !== "&") return null;
+			if (!flush_statement()) return null;
+			i++;
+			continue;
+		}
+		if (ch === "|") {
+			if (next === "|") return null;
+			if (!flush_stage()) return null;
+			continue;
+		}
+		if (ch === " " || ch === "\t" || ch === "\r") {
+			flush_word();
+			continue;
+		}
+		current += ch;
+		in_word = true;
+	}
+	if (quote !== "") return null;
+	if (!flush_statement()) return null;
+	return statements.length ? statements : null;
+}
+
+/**
+ * @param {string[]} args
+ * @returns {{ tool: "read" | "search" | "find", paths: string[] } | null}
+ */
+function classify_inspection_stage(args) {
+	const command = args[0];
+	if (!command || command.includes("=")) return null;
+	const rest = args.slice(1);
+	if (command === "cat") {
+		/** @type {string[]} */
+		const paths = [];
+		let after_end = false;
+		for (const arg of rest) {
+			if (!after_end && arg === "--") {
+				after_end = true;
+				continue;
+			}
+			if (arg === "-") return null;
+			if (!after_end && arg.startsWith("-")) continue;
+			paths.push(arg);
+		}
+		return paths.length ? { tool: "read", paths } : null;
+	}
+	if (command === "head" || command === "tail") {
+		/** @type {string[]} */
+		const paths = [];
+		let after_end = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i];
+			if (!after_end && arg === "--") {
+				after_end = true;
+				continue;
+			}
+			if (arg === "-") return null;
+			if (!after_end && arg.startsWith("-")) {
+				if (
+					command === "tail" &&
+					(arg === "-f" ||
+						arg === "-F" ||
+						arg === "--follow" ||
+						arg.startsWith("--follow=") ||
+						arg === "--retry" ||
+						/^-[a-zA-Z]*[fF]/.test(arg))
+				) {
+					return null;
+				}
+				if (
+					arg === "-n" ||
+					arg === "-c" ||
+					arg === "--lines" ||
+					arg === "--bytes"
+				) {
+					i++;
+				}
+				continue;
+			}
+			paths.push(arg);
+		}
+		return paths.length ? { tool: "read", paths } : null;
+	}
+	if (command === "sed") {
+		let quiet = false;
+		/** @type {string[]} */
+		const scripts = [];
+		/** @type {string[]} */
+		const positionals = [];
+		let after_end = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i];
+			if (!after_end && arg === "--") {
+				after_end = true;
+				continue;
+			}
+			if (!after_end && arg.startsWith("-") && arg.length > 1) {
+				if (arg === "-n" || arg === "--quiet" || arg === "--silent") {
+					quiet = true;
+				} else if (
+					arg === "-E" ||
+					arg === "-r" ||
+					arg === "--regexp-extended"
+				) {
+					continue;
+				} else if (arg === "-e" || arg === "--expression") {
+					if (i + 1 >= rest.length) return null;
+					scripts.push(rest[++i]);
+				} else if (arg.startsWith("--expression=")) {
+					scripts.push(arg.slice("--expression=".length));
+				} else {
+					return null;
+				}
+				continue;
+			}
+			positionals.push(arg);
+		}
+		if (!quiet) return null;
+		const files = scripts.length ? positionals : positionals.slice(1);
+		if (!scripts.length && positionals.length) scripts.push(positionals[0]);
+		if (!scripts.length || !files.length || files.includes("-")) return null;
+		if (!scripts.every((script) => SED_PRINT_RANGE.test(script))) return null;
+		return { tool: "read", paths: files };
+	}
+	if (
+		command === "grep" ||
+		command === "egrep" ||
+		command === "fgrep" ||
+		command === "rg"
+	) {
+		let has_pattern_flag = false;
+		let recursive = command === "rg";
+		/** @type {string[]} */
+		const positionals = [];
+		let after_end = false;
+		for (let i = 0; i < rest.length; i++) {
+			const arg = rest[i];
+			if (!after_end && arg === "--") {
+				after_end = true;
+				continue;
+			}
+			if (!after_end && arg.startsWith("-") && arg.length > 1) {
+				if (arg === "-f" || arg === "--file" || arg.startsWith("--file=")) {
+					return null;
+				}
+				if (arg === "-e" || arg === "--regexp") {
+					has_pattern_flag = true;
+					i++;
+					continue;
+				}
+				if (arg.startsWith("--regexp=")) {
+					has_pattern_flag = true;
+					continue;
+				}
+				if (GREP_VALUE_FLAGS.has(arg)) {
+					i++;
+					continue;
+				}
+				if (
+					arg === "-r" ||
+					arg === "-R" ||
+					arg === "--recursive" ||
+					arg === "--dereference-recursive" ||
+					/^-[a-zA-Z]*[rR]/.test(arg)
+				) {
+					recursive = true;
+				}
+				continue;
+			}
+			positionals.push(arg);
+		}
+		const paths = has_pattern_flag ? positionals : positionals.slice(1);
+		if (!has_pattern_flag && !positionals.length) return null;
+		if (paths.includes("-")) return null;
+		if (!paths.length && !recursive) return null;
+		return { tool: "search", paths };
+	}
+	if (command === "find") {
+		/** @type {string[]} */
+		const paths = [];
+		let collecting_paths = true;
+		for (const arg of rest) {
+			if (FIND_BLOCKED_ACTIONS.has(arg)) return null;
+			if (collecting_paths) {
+				if (arg.startsWith("-") || arg === "!" || arg === "," || arg === "(") {
+					collecting_paths = false;
+				} else {
+					paths.push(arg);
+				}
+			}
+		}
+		return { tool: "find", paths };
+	}
+	return null;
+}
+
+/**
+ * @param {string[]} args
+ * @returns {boolean}
+ */
+function is_readonly_pipe_filter(args) {
+	const command = args[0];
+	if (!command) return false;
+	if (command === "sed") {
+		return (
+			args.includes("-n") &&
+			!args.some(
+				(arg) =>
+					arg === "-i" || arg.startsWith("-i") || arg.startsWith("--in-place"),
+			)
+		);
+	}
+	if (command === "tail") {
+		return !args.some(
+			(arg) =>
+				arg === "-f" ||
+				arg === "-F" ||
+				arg === "--follow" ||
+				arg.startsWith("--follow="),
+		);
+	}
+	return PIPE_FILTER_COMMANDS.has(command);
+}
+
+/**
+ * @param {string} cwd
+ * @param {string} raw_path
+ * @returns {boolean}
+ */
+function path_requires_shell(cwd, raw_path) {
+	if (
+		raw_path === "/proc" ||
+		raw_path.startsWith("/proc/") ||
+		raw_path === "/sys" ||
+		raw_path.startsWith("/sys/") ||
+		raw_path === "/dev" ||
+		raw_path.startsWith("/dev/")
+	) {
+		return true;
+	}
+	if (/[*?[\]]/.test(raw_path)) return false;
+	const resolved = absolute_path(cwd, raw_path);
+	try {
+		const stats = statSync(resolved);
+		if (!stats.isFile() && !stats.isDirectory()) return true;
+		if (stats.isFile() && stats.size > STREAM_FILE_BYTES_MAX) return true;
+	} catch {
+		/* Missing or unexpanded paths are checked by the file tools. */
+	}
+	return false;
+}
+
+/**
+ * Return a block reason if a bash command only reads, searches, or finds files
+ * that the structured file tools handle directly.
+ * @param {string} command
+ * @param {string} cwd
+ * @param {string[]} active_tools
+ * @returns {string | null}
+ */
+function blocked_file_inspection_reason(command, cwd, active_tools) {
+	const statements = parse_simple_shell(command);
+	if (!statements) return null;
+	/** @type {Set<"read" | "search" | "find">} */
+	const needed_tools = new Set();
+	/** @type {string[]} */
+	const paths = [];
+	for (const pipeline of statements) {
+		const primary = classify_inspection_stage(pipeline[0]);
+		if (!primary) return null;
+		for (let i = 1; i < pipeline.length; i++) {
+			if (!is_readonly_pipe_filter(pipeline[i])) return null;
+		}
+		needed_tools.add(primary.tool);
+		paths.push(...primary.paths);
+	}
+	const active = new Set(active_tools);
+	for (const tool of needed_tools) {
+		if (!active.has(tool)) return null;
+	}
+	if (paths.some((target) => path_requires_shell(cwd, target))) {
+		return null;
+	}
+	const tools_list = [...needed_tools].join("/");
+	const batch_hint =
+		statements.length > 1 && active.has("codemode")
+			? " Batch multiple file calls in codemode instead of chaining shell commands."
+			: "";
+	return `Use ${tools_list} instead of shell file inspection (read streams up to 128 MiB with offset/limit; search accepts a directory or single file path as root).${batch_hint}`;
+}
 
 const nix_bin = "@piFiles@/bin/pi-files";
 const binary =
@@ -201,20 +655,39 @@ export default function register(pi) {
 	pi.on("session_shutdown", () => {
 		scripts.clear();
 	});
-	pi.on("tool_call", (event) => {
-		if (event.toolName !== "bash" || !event.parentToolCallId) return;
-		const started = scripts.get(event.parentToolCallId);
-		if (started === undefined) return;
-		const input = /** @type {{timeout?:number}} */ (event.input);
-		const remaining = Math.floor(15 - (performance.now() - started) / 1000);
-		if (remaining < 1 || (input.timeout ?? 0) > 15) {
-			return {
-				block: true,
-				reason:
-					"Nested shell budget is 15s per script. Use monitor with yield_ms:0 for long commands, not polling loops.",
-			};
+	pi.on("before_agent_start", (event) => {
+		if (event.systemPromptOptions.toolSnippets.bash) {
+			event.systemPromptOptions.toolSnippets.bash =
+				"Execute shell commands for builds, git, and OS tasks (use read, search, find, edit for files)";
 		}
-		input.timeout = Math.min(input.timeout ?? remaining, remaining);
+	});
+	pi.on("tool_call", (event, context) => {
+		if (event.toolName !== "bash") return;
+		const input = /** @type {{command?: unknown, timeout?: number}} */ (
+			event.input
+		);
+		if (event.parentToolCallId) {
+			const started = scripts.get(event.parentToolCallId);
+			if (started !== undefined) {
+				const remaining = Math.floor(15 - (performance.now() - started) / 1000);
+				if (remaining < 1 || (input.timeout ?? 0) > 15) {
+					return {
+						block: true,
+						reason:
+							"Nested shell budget is 15s per script. Use monitor with yield_ms:0 for long commands, not polling loops.",
+					};
+				}
+				input.timeout = Math.min(input.timeout ?? remaining, remaining);
+			}
+		}
+		if (typeof input.command === "string") {
+			const reason = blocked_file_inspection_reason(
+				input.command,
+				context.cwd,
+				pi.getActiveTools(),
+			);
+			if (reason) return { block: true, reason };
+		}
 	});
 	pi.on("tool_result", (event) => {
 		if (event.toolName !== "codemode") return;
@@ -285,7 +758,7 @@ export default function register(pi) {
 			"Find regular workspace files using fuzzy filenames (default, case-insensitive subsequences) or explicit glob mode. Exact paths and filenames outrank fuzzy matches. Honors .gitignore and .ignore, excludes hidden files by default, never follows symlinks or enters .git. root defaults to cwd. include/exclude are root-relative glob lists. Returns paths, not content revisions. Default page: 20, maximum 100, within 32 KiB.",
 		promptSnippet: "Discover filenames with structured fuzzy or glob results",
 		promptGuidelines: [
-			"Use find for filenames and search for file contents instead of shell find/rg pipelines. Narrow root and use include/exclude globs when possible.",
+			"Use find for filenames and search for file contents instead of shell find/rg/grep pipelines. Narrow root and use include/exclude globs when possible.",
 			"Follow next_cursor with the same query, scope, and mode until null. Restart without cursor after stale_cursor. Find returns paths only. Read relevant content before editing.",
 		],
 		parameters: Type.Object({
@@ -326,16 +799,22 @@ export default function register(pi) {
 		name: "search",
 		label: "Search",
 		description:
-			"Search NUL-free UTF-8 workspace files, one line at a time. Literal and case-sensitive by default, with explicit regex mode and case_sensitive=false. Same root/include/exclude/hidden rules as find. Returns exact whole-line content, 1-based line ranges, and freshly validated revisions usable by edit. context is 0..5 lines on each side. Empty matches succeed. Follow next_cursor for continuation. Oversized files are counted and make complete=false even when next_cursor=null. Unreadable files fail explicitly. Default page: 20, maximum 100, within 32 KiB.",
+			"Search NUL-free UTF-8 files, one line at a time. root may be a directory or a single file path (relative to cwd by default). Literal and case-sensitive by default, with explicit regex mode and case_sensitive=false. Directory searches use the same include/exclude/hidden rules as find. Streams files up to 128 MiB. Returns exact whole-line content, 1-based line ranges, and freshly validated revisions usable by edit (for files up to 16 MiB). context is 0..5 lines on each side. Empty matches succeed. Follow next_cursor for continuation. Oversized files are counted and make complete=false even when next_cursor=null. Unreadable files fail explicitly. Default page: 20, maximum 100, within 32 KiB.",
 		promptSnippet:
 			"Search literal text or regex with exact line context and edit revisions",
 		promptGuidelines: [
+			"Use search instead of shell grep/rg (pass a single file path as root to search one file without walking its parent directory). Batch multiple searches and reads in codemode instead of chaining shell grep/sed commands.",
 			"Prefer literal search. Regex syntax only applies with mode=regex. No shell quoting or escaping is needed for literal queries, including leading dashes or braces.",
 			"Search content contains only source bytes. A match's revision can be used for edits to the returned lines. Read surrounding code when needed and read again after stale_revision.",
 			"Follow next_cursor with unchanged query, scope, mode, case sensitivity, and context. A page may be empty but still have a continuation. Check complete and skipped. Restart after stale_cursor.",
 		],
 		parameters: Type.Object({
 			...discovery_parameters,
+			root: Type.Optional(
+				Type.String({
+					description: "Directory or file path, relative to cwd by default",
+				}),
+			),
 			mode: Type.Optional(
 				Type.Union([Type.Literal("literal"), Type.Literal("regex")]),
 			),
@@ -367,9 +846,10 @@ export default function register(pi) {
 		name: "read",
 		label: "Read",
 		description:
-			"Read UTF-8 text with a revision and exact, unannotated structured content. Window mode returns whole lines within 32 KiB and at most 1000 lines, with next_line for continuation. Complete mode returns the entire file or a size error, never partial content. Text snapshots are limited to 16 MiB. Images use Pi's built-in reader.",
+			"Read UTF-8 text with a revision and exact, unannotated structured content. Window mode returns whole lines within 32 KiB and at most 1000 lines, with next_line for continuation, streaming files up to 128 MiB. Complete mode returns the entire file or a size error, never partial content. Images use Pi's built-in reader.",
 		promptSnippet: "Read text with revisions, explicit completeness, or images",
 		promptGuidelines: [
+			"Use read instead of shell cat, sed, head, or tail to inspect files (including large files up to 128 MiB via offset/limit). Batch multiple reads and searches in codemode instead of chaining shell commands.",
 			"Read relevant content before editing and copy its revision. Search revisions also cover the lines returned in a match. In codemode, read returns an object: use result.content, not the whole result, as file text. Check kind and complete before parsing a whole document.",
 			"Use read mode=complete for JSON up to 32 KiB. For larger JSON, use jq to select fields instead of parsing partial windows. Window reads return next_line without adding annotations to content.",
 		],

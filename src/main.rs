@@ -10,10 +10,15 @@ use xattr::FileExt;
 mod discovery;
 mod patch;
 
-const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+pub(crate) const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+pub(crate) const STREAM_FILE_BYTES_MAX: u64 = 128 * 1024 * 1024;
 const REQUEST_BYTES_MAX: u64 = 2 * FILE_BYTES_MAX;
 const OUTPUT_BYTES_MAX: usize = 32 * 1024;
 const WINDOW_LINES_MAX: u32 = 1000;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+const _: () = assert!(STREAM_FILE_BYTES_MAX >= FILE_BYTES_MAX);
+const _: () = assert!(STREAM_FILE_BYTES_MAX <= u32::MAX as u64);
 
 #[derive(Debug, Deserialize)]
 struct Envelope {
@@ -274,20 +279,75 @@ struct Snapshot {
     file: File,
 }
 
-fn revision(path: &Path, content: &str) -> String {
+pub(crate) fn revision_digest(path: &Path) -> Sha256 {
     let mut digest = Sha256::new();
     digest.update(path.as_os_str().as_encoded_bytes());
     digest.update([0]);
-    digest.update(content.as_bytes());
+    digest
+}
+
+pub(crate) fn finalize_revision(digest: Sha256) -> String {
     format!("sha256:{:x}", digest.finalize())
 }
 
-fn snapshot(path: &Path) -> Result<Snapshot> {
-    text_snapshot(path)?
-        .ok_or_else(|| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))
+fn revision(path: &Path, content: &str) -> String {
+    let mut digest = revision_digest(path);
+    digest.update(content.as_bytes());
+    finalize_revision(digest)
 }
 
-fn text_snapshot(path: &Path) -> Result<Option<Snapshot>> {
+#[derive(Default)]
+pub(crate) struct Utf8StreamValidator {
+    pending: [u8; 4],
+    pending_len: usize,
+}
+
+impl Utf8StreamValidator {
+    pub(crate) fn push(&mut self, bytes: &[u8]) -> bool {
+        if memchr::memchr(0, bytes).is_some() {
+            return false;
+        }
+        let mut rest = bytes;
+        if self.pending_len > 0 {
+            while !rest.is_empty() {
+                debug_assert!(self.pending_len < 4);
+                self.pending[self.pending_len] = rest[0];
+                self.pending_len += 1;
+                rest = &rest[1..];
+                match std::str::from_utf8(&self.pending[..self.pending_len]) {
+                    Ok(_) => {
+                        self.pending_len = 0;
+                        break;
+                    }
+                    Err(error) if error.error_len().is_some() => return false,
+                    Err(_) => {}
+                }
+            }
+            if self.pending_len > 0 {
+                return true;
+            }
+        }
+        match std::str::from_utf8(rest) {
+            Ok(_) => true,
+            Err(error) => {
+                if error.error_len().is_some() {
+                    return false;
+                }
+                let tail = &rest[error.valid_up_to()..];
+                debug_assert!(tail.len() < 4);
+                self.pending[..tail.len()].copy_from_slice(tail);
+                self.pending_len = tail.len();
+                true
+            }
+        }
+    }
+
+    pub(crate) fn finish(&self) -> bool {
+        self.pending_len == 0
+    }
+}
+
+fn open_regular_file(path: &Path) -> Result<(PathBuf, File, Metadata)> {
     let path = fs::canonicalize(path).map_err(operational)?;
     let file = fs::OpenOptions::new()
         .read(true)
@@ -301,6 +361,24 @@ fn text_snapshot(path: &Path) -> Result<Option<Snapshot>> {
             "Only regular files are supported",
         ));
     }
+    Ok((path, file, metadata))
+}
+
+fn snapshot(path: &Path) -> Result<Snapshot> {
+    text_snapshot(path)?
+        .ok_or_else(|| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))
+}
+
+fn text_snapshot(path: &Path) -> Result<Option<Snapshot>> {
+    let (path, file, metadata) = open_regular_file(path)?;
+    text_snapshot_from_open(path, file, metadata)
+}
+
+fn text_snapshot_from_open(
+    path: PathBuf,
+    file: File,
+    metadata: Metadata,
+) -> Result<Option<Snapshot>> {
     if metadata.len() > FILE_BYTES_MAX {
         return Err(Failure::new(
             "file_too_large",
@@ -371,6 +449,193 @@ fn read_budget_hint(size: usize, fallback: &str) -> String {
     }
 }
 
+fn read_window_streaming(
+    path: PathBuf,
+    mut file: File,
+    metadata: Metadata,
+    offset: u32,
+    limit: u32,
+    max_bytes: usize,
+) -> Result<Response> {
+    if max_bytes == 0 || max_bytes > OUTPUT_BYTES_MAX {
+        return Err(Failure::new("invalid_budget", "max_bytes must be 1..32768"));
+    }
+    if offset == 0 || limit == 0 || limit > WINDOW_LINES_MAX {
+        return Err(Failure::new(
+            "invalid_range",
+            "offset must be positive and limit must be 1..1000",
+        ));
+    }
+    if metadata.len() > STREAM_FILE_BYTES_MAX {
+        return Err(Failure::new(
+            "file_too_large",
+            "File exceeds the 128 MiB streaming limit",
+        ));
+    }
+    let mut digest = revision_digest(&path);
+    let mut utf8 = Utf8StreamValidator::default();
+    let mut chunk_buffer = [0_u8; STREAM_CHUNK_BYTES];
+    let mut total_bytes = 0_u64;
+    let mut total_lines = 0_u64;
+    let mut current_line = 1_u64;
+    let mut current_line_len = 0_usize;
+    let mut line_buffer = Vec::new();
+    let mut window_bytes = Vec::new();
+    let mut captured_lines = 0_u32;
+    let mut window_closed = false;
+    let mut first_line_too_large: Option<usize> = None;
+    let offset_u64 = u64::from(offset);
+
+    let finish_line = |current_line: &mut u64,
+                       current_line_len: &mut usize,
+                       total_lines: &mut u64,
+                       line_buffer: &mut Vec<u8>,
+                       window_bytes: &mut Vec<u8>,
+                       captured_lines: &mut u32,
+                       window_closed: &mut bool,
+                       first_line_too_large: &mut Option<usize>| {
+        if *current_line == offset_u64 && *current_line_len > max_bytes {
+            *first_line_too_large = Some(*current_line_len);
+            *window_closed = true;
+        } else if !*window_closed && *current_line >= offset_u64 && *captured_lines < limit {
+            if window_bytes.len() + *current_line_len <= max_bytes {
+                debug_assert_eq!(line_buffer.len(), *current_line_len);
+                window_bytes.extend_from_slice(line_buffer);
+                *captured_lines += 1;
+                if *captured_lines == limit {
+                    *window_closed = true;
+                }
+            } else {
+                *window_closed = true;
+            }
+        }
+        line_buffer.clear();
+        *current_line_len = 0;
+        *total_lines += 1;
+        *current_line += 1;
+    };
+
+    loop {
+        let count = file.read(&mut chunk_buffer).map_err(operational)?;
+        if count == 0 {
+            break;
+        }
+        total_bytes += count as u64;
+        if total_bytes > STREAM_FILE_BYTES_MAX {
+            return Err(Failure::new(
+                "file_too_large",
+                "File grew beyond the 128 MiB streaming limit",
+            ));
+        }
+        let chunk = &chunk_buffer[..count];
+        if !utf8.push(chunk) {
+            return Err(Failure::new(
+                "unsupported_encoding",
+                "File is not NUL-free UTF-8 text",
+            ));
+        }
+        digest.update(chunk);
+
+        let mut position = 0_usize;
+        for newline in memchr::memchr_iter(b'\n', chunk) {
+            let segment = &chunk[position..=newline];
+            if !window_closed && current_line >= offset_u64 {
+                if current_line_len == line_buffer.len()
+                    && line_buffer.len() + segment.len() <= max_bytes
+                {
+                    line_buffer.extend_from_slice(segment);
+                } else {
+                    line_buffer.clear();
+                }
+            }
+            current_line_len += segment.len();
+            finish_line(
+                &mut current_line,
+                &mut current_line_len,
+                &mut total_lines,
+                &mut line_buffer,
+                &mut window_bytes,
+                &mut captured_lines,
+                &mut window_closed,
+                &mut first_line_too_large,
+            );
+            position = newline + 1;
+        }
+        if position < chunk.len() {
+            let tail = &chunk[position..];
+            if !window_closed && current_line >= offset_u64 {
+                if current_line_len == line_buffer.len()
+                    && line_buffer.len() + tail.len() <= max_bytes
+                {
+                    line_buffer.extend_from_slice(tail);
+                } else {
+                    line_buffer.clear();
+                }
+            }
+            current_line_len += tail.len();
+        }
+    }
+
+    if !utf8.finish() {
+        return Err(Failure::new(
+            "unsupported_encoding",
+            "File is not NUL-free UTF-8 text",
+        ));
+    }
+    if current_line_len > 0 {
+        finish_line(
+            &mut current_line,
+            &mut current_line_len,
+            &mut total_lines,
+            &mut line_buffer,
+            &mut window_bytes,
+            &mut captured_lines,
+            &mut window_closed,
+            &mut first_line_too_large,
+        );
+    }
+    let current_metadata = fs::metadata(&path).map_err(operational)?;
+    if !same_file_state(&metadata, &current_metadata) {
+        return Err(Failure::new(
+            "file_changed",
+            "File changed during the read. Retry the read.",
+        ));
+    }
+    debug_assert!(total_lines <= STREAM_FILE_BYTES_MAX);
+    let total_lines = total_lines as u32;
+    if let Some(size) = first_line_too_large {
+        let hint = read_budget_hint(size, "Use a command to extract part of this line.");
+        return Err(Failure::new(
+            "line_too_large",
+            format!("Line {offset} is {size} bytes, exceeding max_bytes={max_bytes}. {hint}"),
+        ));
+    }
+    if offset_u64 > u64::from(total_lines) + 1 {
+        return Err(Failure::new(
+            "invalid_range",
+            format!(
+                "offset is past EOF. File has {total_lines} lines, EOF is {}.",
+                total_lines + 1
+            ),
+        ));
+    }
+    let content = String::from_utf8(window_bytes)
+        .map_err(|_| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))?;
+    debug_assert!(content.len() <= max_bytes);
+    let end = (offset - 1) + captured_lines;
+    debug_assert!(end <= total_lines);
+    Ok(Response::Read {
+        path,
+        revision: finalize_revision(digest),
+        content,
+        start_line: offset,
+        end_line: (captured_lines > 0).then_some(end),
+        total_lines,
+        next_line: (end < total_lines).then_some(end + 1),
+        complete: offset == 1 && end == total_lines,
+    })
+}
+
 fn read_file(
     path: &Path,
     mode: ReadMode,
@@ -381,7 +646,27 @@ fn read_file(
     if max_bytes == 0 || max_bytes > OUTPUT_BYTES_MAX {
         return Err(Failure::new("invalid_budget", "max_bytes must be 1..32768"));
     }
-    let snapshot = snapshot(path)?;
+    let (canonical_path, file, metadata) = open_regular_file(path)?;
+    if metadata.len() > FILE_BYTES_MAX {
+        return match mode {
+            ReadMode::Window => {
+                read_window_streaming(canonical_path, file, metadata, offset, limit, max_bytes)
+            }
+            ReadMode::Complete => {
+                let size = metadata.len();
+                let hint = read_budget_hint(
+                    usize::try_from(size).unwrap_or(usize::MAX),
+                    "Use window mode for text or select fields with jq for JSON.",
+                );
+                Err(Failure::new(
+                    "read_too_large",
+                    format!("File is {size} bytes, exceeding max_bytes={max_bytes}. {hint}"),
+                ))
+            }
+        };
+    }
+    let snapshot = text_snapshot_from_open(canonical_path, file, metadata)?
+        .ok_or_else(|| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))?;
     let size = snapshot.content.len();
     if matches!(mode, ReadMode::Complete) && size > max_bytes {
         let hint = read_budget_hint(

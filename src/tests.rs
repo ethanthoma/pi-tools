@@ -327,3 +327,95 @@ fn operational_failure_leaves_original_and_no_temporary_files() -> TestResult {
     assert_eq!(fs::read_dir(directory.path())?.count(), 1);
     Ok(())
 }
+
+#[hegel::test]
+fn streaming_read_matches_snapshot_read(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+
+    let separator = tc.draw(gs::sampled_from(&["\n", "\r\n"]));
+    let mut source = tc
+        .draw(gs::vecs(gs::text().min_codepoint(1).max_size(40)).max_size(24))
+        .join(separator);
+    if tc.draw(gs::booleans()) {
+        source.push_str(separator);
+    }
+    let lines = line_ranges(&source);
+    let offset = tc.draw(
+        gs::integers::<u32>()
+            .min_value(1)
+            .max_value((lines.len() as u32) + 2),
+    );
+    let limit = tc.draw(gs::integers::<u32>().min_value(1).max_value(16));
+    let max_bytes = tc.draw(
+        gs::integers::<usize>()
+            .min_value(1)
+            .max_value(source.len().clamp(1, OUTPUT_BYTES_MAX)),
+    );
+    let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let path = directory.path().join("sample.txt");
+    fs::write(&path, &source).unwrap_or_else(|error| panic!("{error}"));
+
+    let expected = read_file(&path, ReadMode::Window, offset, limit, max_bytes);
+    let (canonical, file, metadata) =
+        open_regular_file(&path).unwrap_or_else(|error| panic!("{error}"));
+    let actual = read_window_streaming(canonical, file, metadata, offset, limit, max_bytes);
+
+    match (expected, actual) {
+        (Ok(expected), Ok(actual)) => {
+            let expected_json =
+                serde_json::to_value(&expected).unwrap_or_else(|error| panic!("{error}"));
+            let actual_json =
+                serde_json::to_value(&actual).unwrap_or_else(|error| panic!("{error}"));
+            assert_eq!(actual_json, expected_json);
+        }
+        (Err(expected), Err(actual)) => {
+            assert_eq!(actual.error, expected.error);
+            assert_eq!(actual.message, expected.message);
+        }
+        (expected, actual) => panic!("streaming diverged: expected={expected:?} actual={actual:?}"),
+    }
+}
+
+#[test]
+fn streaming_read_handles_files_above_snapshot_limit() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("huge.il");
+    let line = format!("{}λ\n", "a".repeat(62));
+    let repeat_count = (FILE_BYTES_MAX as usize / line.len()) + 16;
+    {
+        let mut file = File::create(&path)?;
+        for _ in 0..repeat_count {
+            file.write_all(line.as_bytes())?;
+        }
+    }
+    assert!(fs::metadata(&path)?.len() > FILE_BYTES_MAX);
+    let target_offset = (repeat_count - 2) as u32;
+    let Response::Read {
+        content,
+        revision,
+        start_line,
+        end_line,
+        total_lines,
+        next_line,
+        complete,
+        ..
+    } = read_file(&path, ReadMode::Window, target_offset, 2, OUTPUT_BYTES_MAX)?
+    else {
+        return Err("Expected streaming read".into());
+    };
+    assert_eq!(start_line, target_offset);
+    assert_eq!(end_line, Some(target_offset + 1));
+    assert_eq!(total_lines, repeat_count as u32);
+    assert_eq!(next_line, Some(repeat_count as u32));
+    assert!(!complete);
+    assert_eq!(content, format!("{line}{line}"));
+    assert!(revision.starts_with("sha256:"));
+    assert_eq!(
+        read_file(&path, ReadMode::Complete, 1, 1, OUTPUT_BYTES_MAX)
+            .err()
+            .ok_or("Expected read_too_large")?
+            .error,
+        "read_too_large"
+    );
+    Ok(())
+}

@@ -241,7 +241,7 @@ fn search_bounds_are_explicit_and_pagination_does_not_lose_matches() -> TestResu
     File::options()
         .write(true)
         .open(&large)?
-        .set_len(crate::FILE_BYTES_MAX + 1)?;
+        .set_len(crate::STREAM_FILE_BYTES_MAX + 1)?;
     let page = search(search_request(directory.path(), "none"))?;
     assert_eq!(page.skipped.binary, 2);
     assert_eq!(page.skipped.oversized, 1);
@@ -290,7 +290,7 @@ fn search_bounds_are_explicit_and_pagination_does_not_lose_matches() -> TestResu
         File::options()
             .write(true)
             .open(path)?
-            .set_len(crate::FILE_BYTES_MAX + 1)?;
+            .set_len(crate::STREAM_FILE_BYTES_MAX + 1)?;
     }
     let page = search(search_request(budget_directory.path(), "none"))?;
     assert!(page.matches.is_empty());
@@ -340,4 +340,247 @@ fn filesystem_failures_are_not_reported_as_empty_results() -> TestResult {
         "discovery_failed"
     );
     Ok(())
+}
+
+#[test]
+fn search_accepts_single_file_root_and_prunes_unrelated_directories() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let target = directory.path().join("appmanifest_2444750.acf");
+    fs::write(&target, "first\nShape of Dreams\nthird\nShape of Dreams\n")?;
+    let unrelated = directory.path().join("common");
+    fs::create_dir(&unrelated)?;
+    fs::write(unrelated.join("ignored.txt"), "Shape of Dreams\n")?;
+    fs::write(unrelated.join(".gitignore"), "[z-a]\n")?;
+
+    let mut single = search_request(&target, "Shape of Dreams");
+    single.limit = 1;
+    single.context = 1;
+    let first = search(single)?;
+    assert_eq!(first.matches.len(), 1);
+    assert_eq!(first.matches[0].path, target);
+    assert_eq!(first.matches[0].line, 2);
+    assert_eq!(first.matches[0].content, "first\nShape of Dreams\nthird\n");
+    assert!(!first.complete);
+
+    let mut second_request = search_request(&target, "Shape of Dreams");
+    second_request.limit = 1;
+    second_request.context = 1;
+    second_request.cursor = first.next_cursor;
+    let second = search(second_request)?;
+    assert_eq!(second.matches.len(), 1);
+    assert_eq!(second.matches[0].line, 4);
+    assert!(second.complete);
+
+    // Non-wildcard include prunes unrelated subdirectories (so common/.gitignore is never visited).
+    let mut pruned = search_request(directory.path(), "Shape of Dreams");
+    pruned.scope.include.push("appmanifest*".into());
+    let page = search(pruned)?;
+    assert!(page.complete);
+    assert_eq!(page.matches.len(), 2);
+    assert!(page.matches.iter().all(|found| found.path == target));
+    Ok(())
+}
+
+#[hegel::test]
+fn streaming_search_matches_in_memory_search(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+
+    let separator = tc.draw(gs::sampled_from(&["\n", "\r\n"]));
+    let vocabulary = &["alpha", "beta", "λ-hit", "HIT", "other line"];
+    let line_count = tc.draw(gs::integers::<usize>().min_value(0).max_value(24));
+    let mut lines = Vec::with_capacity(line_count);
+    for _ in 0..line_count {
+        lines.push(tc.draw(gs::sampled_from(vocabulary)));
+    }
+    let mut source = lines.join(separator);
+    if !source.is_empty() && tc.draw(gs::booleans()) {
+        source.push_str(separator);
+    }
+    let query = tc.draw(gs::sampled_from(&["hit", "λ-hit", "alpha|beta", "^HIT$"]));
+    let regex_mode = tc.draw(gs::booleans());
+    let case_sensitive = tc.draw(gs::booleans());
+    let context = tc.draw(gs::integers::<u32>().min_value(0).max_value(5));
+    let start_line = tc.draw(gs::integers::<usize>().min_value(0).max_value(line_count));
+    let max_matches = tc.draw(gs::integers::<usize>().min_value(1).max_value(8));
+
+    let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    let path = directory.path().join("sample.txt");
+    fs::write(&path, &source).unwrap_or_else(|error| panic!("{error}"));
+    let canonical = fs::canonicalize(&path).unwrap_or_else(|error| panic!("{error}"));
+    let metadata = fs::metadata(&canonical).unwrap_or_else(|error| panic!("{error}"));
+    let entry = Entry {
+        path: canonical.clone(),
+        relative: "sample.txt".into(),
+        metadata,
+    };
+
+    let literal_prefilter = if regex_mode {
+        None
+    } else {
+        Some(
+            AhoCorasickBuilder::new()
+                .ascii_case_insensitive(!case_sensitive)
+                .build([query])
+                .unwrap_or_else(|error| panic!("{error}")),
+        )
+    };
+    let pattern = if regex_mode {
+        query.to_owned()
+    } else {
+        regex::escape(query)
+    };
+    let matcher = RegexBuilder::new(&pattern)
+        .case_insensitive(!case_sensitive)
+        .multi_line(true)
+        .crlf(true)
+        .build()
+        .unwrap_or_else(|error| panic!("{error}"));
+    let params = StreamSearchParams {
+        start_line,
+        literal_prefilter: literal_prefilter.as_ref(),
+        literal_query_len: query.len(),
+        matcher: &matcher,
+        context: context as usize,
+        max_matches,
+    };
+    let outcome = scan_large_file(&entry, &params).unwrap_or_else(|error| panic!("{error}"));
+
+    let all_ranges = crate::line_ranges(&source);
+    let expected_matches: Vec<(usize, usize, usize, String)> = (start_line..all_ranges.len())
+        .filter(|&idx| {
+            let line = &source[all_ranges[idx].clone()];
+            match &literal_prefilter {
+                Some(ac) => ac.is_match(line.as_bytes()),
+                None => matcher.is_match(line),
+            }
+        })
+        .take(max_matches)
+        .map(|idx| {
+            let first = idx.saturating_sub(context as usize);
+            let end = (idx + context as usize + 1).min(all_ranges.len());
+            (
+                idx,
+                first,
+                end - 1,
+                source[all_ranges[first].start..all_ranges[end - 1].end].to_owned(),
+            )
+        })
+        .collect();
+
+    match outcome {
+        ScanOutcome::NoMatch => assert!(expected_matches.is_empty()),
+        ScanOutcome::StreamMatched(matched) => {
+            assert_eq!(matched.total_lines, all_ranges.len());
+            assert_eq!(matched.revision, crate::revision(&canonical, &source));
+            let actual: Vec<(usize, usize, usize, String)> = matched
+                .matches
+                .into_iter()
+                .map(|item| {
+                    let StreamMatchContent::Text(text) = item.content else {
+                        panic!("Unexpected TooLarge for small property sample");
+                    };
+                    (
+                        item.line_index,
+                        item.start_line_index,
+                        item.end_line_index,
+                        text,
+                    )
+                })
+                .collect();
+            assert_eq!(actual, expected_matches);
+        }
+        _ => panic!("Unexpected non-text outcome for valid UTF-8 sample"),
+    }
+}
+
+#[test]
+fn search_streams_files_above_snapshot_limit() -> TestResult {
+    use std::io::Write;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("dump.il");
+    let filler = format!("{}\n", "x".repeat(1023));
+    let target_line_num = (crate::FILE_BYTES_MAX as usize / filler.len()) + 5;
+    {
+        let mut file = File::create(&path)?;
+        for index in 1..=(target_line_num + 5) {
+            if index == target_line_num {
+                writeln!(file, "method HarmonyPatch_Target()")?;
+            } else {
+                file.write_all(filler.as_bytes())?;
+            }
+        }
+    }
+    assert!(fs::metadata(&path)?.len() > crate::FILE_BYTES_MAX);
+    let mut request = search_request(&path, "HarmonyPatch_Target");
+    request.context = 1;
+    let page = search(request)?;
+    assert!(page.complete);
+    assert_eq!(page.skipped.oversized, 0);
+    assert_eq!(page.matches.len(), 1);
+    assert_eq!(page.matches[0].line, target_line_num as u32);
+    assert_eq!(page.matches[0].start_line, target_line_num as u32 - 1);
+    assert_eq!(page.matches[0].end_line, target_line_num as u32 + 1);
+    assert!(page.matches[0].revision.starts_with("sha256:"));
+    Ok(())
+}
+
+#[hegel::test]
+fn pruned_include_matches_unpruned_inventory(tc: hegel::TestCase) {
+    use hegel::generators as gs;
+
+    let paths = &[
+        "appmanifest_1.acf",
+        "appmanifest_dir/sub.acf",
+        "common/appmanifest_2.acf",
+        "src/main.rs",
+        "src/nested/lib.rs",
+        "src_other/file.rs",
+        "target/debug/out.rs",
+    ];
+    let patterns = &[
+        "appmanifest*",
+        "src/*.rs",
+        "src/nested/*",
+        "src/main.rs",
+        "*.rs",
+        "target/**",
+    ];
+    let selected_paths = tc.draw(gs::vecs(gs::sampled_from(paths)).min_size(1).max_size(7));
+    let selected_patterns: Vec<String> = tc
+        .draw(gs::vecs(gs::sampled_from(patterns)).min_size(1).max_size(3))
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+    let directory = tempfile::tempdir().unwrap_or_else(|error| panic!("{error}"));
+    for rel in selected_paths {
+        let full = directory.path().join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap_or_else(|error| panic!("{error}"));
+        }
+        fs::write(&full, "body\n").unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    let pruned_scope = Scope {
+        root: directory.path().to_owned(),
+        include: selected_patterns.clone(),
+        ..Scope::default()
+    };
+    let pruned = inventory(&pruned_scope, b"prop", RootKind::DirectoryOnly)
+        .unwrap_or_else(|error| panic!("{error}"));
+
+    let full_scope = Scope {
+        root: directory.path().to_owned(),
+        ..Scope::default()
+    };
+    let full = inventory(&full_scope, b"prop", RootKind::DirectoryOnly)
+        .unwrap_or_else(|error| panic!("{error}"));
+    let matcher = globs(&selected_patterns).unwrap_or_else(|error| panic!("{error}"));
+    let expected: Vec<String> = full
+        .relatives
+        .into_iter()
+        .filter(|rel| matcher.is_match(rel))
+        .collect();
+    assert_eq!(pruned.relatives, expected);
 }
