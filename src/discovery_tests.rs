@@ -514,6 +514,29 @@ fn search_streams_multi_slab_files_with_pagination() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn empty_or_whitespace_cursor_starts_at_first_page() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("hyprland.lua");
+    fs::write(&path, "monitor = 1\nhdr = true\n")?;
+
+    for blank in ["", "   "] {
+        let mut find_req = find_request(directory.path(), "hypr");
+        find_req.cursor = Some(blank.to_owned());
+        let found = find(find_req)?;
+        assert_eq!(found.matches.len(), 1);
+        assert!(found.complete);
+
+        let mut search_req = search_request(&path, "hdr");
+        search_req.cursor = Some(blank.to_owned());
+        let searched = search(search_req)?;
+        assert_eq!(searched.matches.len(), 1);
+        assert_eq!(searched.matches[0].line, 2);
+        assert!(searched.complete);
+    }
+    Ok(())
+}
+
 #[hegel::test]
 fn pruned_include_matches_unpruned_inventory(tc: hegel::TestCase) {
     use hegel::generators as gs;

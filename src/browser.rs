@@ -181,6 +181,8 @@ enum Request {
         block_private_networks: bool,
         #[serde(default)]
         allowed_origins: Vec<String>,
+        #[serde(default)]
+        ignore_https_errors: bool,
     },
     Snapshot {
         #[serde(default = "default_max_chars")]
@@ -203,7 +205,7 @@ enum Request {
         #[serde(default = "default_tables_limit")]
         limit: usize,
     },
-    Metadata,
+    Metadata {},
     Click {
         #[serde(rename = "ref")]
         ref_id: Option<String>,
@@ -283,6 +285,8 @@ enum Request {
     },
     Eval {
         expression: String,
+        #[serde(default = "default_eval_timeout_ms")]
+        timeout_ms: u64,
     },
     Screenshot {
         #[serde(default)]
@@ -361,7 +365,7 @@ enum Request {
         accept: bool,
         prompt_text: Option<String>,
     },
-    Tabs,
+    Tabs {},
     NewTab {
         #[serde(default = "default_blank")]
         url: String,
@@ -372,8 +376,8 @@ enum Request {
     CloseTab {
         target_id: String,
     },
-    Back,
-    Forward,
+    Back {},
+    Forward {},
     Reload {
         #[serde(default)]
         ignore_cache: bool,
@@ -384,11 +388,11 @@ enum Request {
         #[serde(default)]
         mobile: bool,
     },
-    Frames,
+    Frames {},
     Actions {
         steps: Vec<Value>,
     },
-    Close,
+    Close {},
 }
 
 fn default_wait_ms() -> u64 {
@@ -396,6 +400,9 @@ fn default_wait_ms() -> u64 {
 }
 fn default_wait_timeout_ms() -> u64 {
     10_000
+}
+fn default_eval_timeout_ms() -> u64 {
+    30_000
 }
 fn default_max_chars() -> usize {
     SNAPSHOT_CHARS_DEFAULT
@@ -547,7 +554,7 @@ fn require_session(session: &mut Option<CdpSession>) -> io::Result<&mut CdpSessi
 
 fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io::Result<Value> {
     match request {
-        Request::Close => {
+        Request::Close {} => {
             session.take();
             Ok(json!({"kind": "closed"}))
         }
@@ -569,6 +576,7 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io
             allow_file,
             block_private_networks,
             allowed_origins,
+            ignore_https_errors,
         } => {
             validate_navigation_url(&url, allow_file, block_private_networks, &allowed_origins)
                 .map_err(io::Error::other)?;
@@ -581,6 +589,7 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io
                     auto_dismiss_dialogs,
                     humanize,
                     enable_console,
+                    ignore_https_errors,
                     UrlPolicy {
                         allow_file,
                         block_private_networks,
@@ -603,6 +612,13 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io
                 if active.block_ads != block_ads {
                     active.block_ads = block_ads;
                     active.apply_adblock()?;
+                }
+                if active.ignore_https_errors != ignore_https_errors {
+                    let _ = active.call(
+                        "Security.setIgnoreCertificateErrors",
+                        json!({ "ignore": ignore_https_errors }),
+                    );
+                    active.ignore_https_errors = ignore_https_errors;
                 }
             }
             let active = require_session(session)?;
@@ -634,7 +650,7 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io
         Request::Extract { spec } => require_session(session)?.extract(&spec),
         Request::Links { limit } => require_session(session)?.links(limit.clamp(1, 1000)),
         Request::Tables { limit } => require_session(session)?.tables(limit.clamp(1, 100)),
-        Request::Metadata => require_session(session)?.metadata(),
+        Request::Metadata {} => require_session(session)?.metadata(),
         Request::Click {
             ref_id,
             selector,
@@ -727,7 +743,10 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io
             ms,
             timeout_ms.min(30_000),
         ),
-        Request::Eval { expression } => require_session(session)?.eval(&expression),
+        Request::Eval {
+            expression,
+            timeout_ms,
+        } => require_session(session)?.eval(&expression, timeout_ms),
         Request::Screenshot {
             full_page,
             ref_id,
@@ -811,13 +830,13 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io
             accept,
             prompt_text,
         } => require_session(session)?.dialog(accept, prompt_text.as_deref()),
-        Request::Tabs => require_session(session)?.tabs(),
+        Request::Tabs {} => require_session(session)?.tabs(),
         Request::NewTab { url } => require_session(session)?.new_tab(&url),
         Request::SwitchTab { target_id } => require_session(session)?.switch_tab(&target_id),
         Request::CloseTab { target_id } => require_session(session)?.close_tab(&target_id),
-        Request::Frames => require_session(session)?.frames(),
-        Request::Back => require_session(session)?.history(-1),
-        Request::Forward => require_session(session)?.history(1),
+        Request::Frames {} => require_session(session)?.frames(),
+        Request::Back {} => require_session(session)?.history(-1),
+        Request::Forward {} => require_session(session)?.history(1),
         Request::Reload { ignore_cache } => require_session(session)?.reload(ignore_cache),
         Request::Viewport {
             width,
@@ -980,6 +999,7 @@ struct CdpSession {
     auto_dismiss_dialogs: bool,
     humanize: bool,
     runtime_enabled: bool,
+    ignore_https_errors: bool,
     policy: UrlPolicy,
     redactor: SecretRedactor,
     cursor_x: f64,
@@ -1008,6 +1028,7 @@ impl CdpSession {
         auto_dismiss_dialogs: bool,
         humanize: bool,
         enable_console: bool,
+        ignore_https_errors: bool,
         policy: UrlPolicy,
     ) -> io::Result<Self> {
         let (port, child, profile) = if let Some(url) = cdp_url {
@@ -1102,6 +1123,7 @@ impl CdpSession {
             auto_dismiss_dialogs,
             humanize,
             runtime_enabled: enable_console,
+            ignore_https_errors,
             policy,
             redactor: SecretRedactor::default(),
             cursor_x: 120.0,
@@ -1133,6 +1155,12 @@ impl CdpSession {
         let _ = self.call("DOM.enable", json!({}))?;
         let _ = self.call("Network.enable", json!({}))?;
         let _ = self.call("Accessibility.enable", json!({}))?;
+        if self.ignore_https_errors {
+            let _ = self.call(
+                "Security.setIgnoreCertificateErrors",
+                json!({ "ignore": true }),
+            );
+        }
         let _ = self.call(
             "Target.setAutoAttach",
             json!({
@@ -1915,6 +1943,16 @@ impl CdpSession {
         method: &str,
         params: Value,
     ) -> io::Result<Value> {
+        self.call_session_with_timeout(session_id, method, params, Duration::from_secs(30))
+    }
+
+    fn call_session_with_timeout(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> io::Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
         let mut envelope = json!({
@@ -1929,8 +1967,13 @@ impl CdpSession {
         }
         let payload = serde_json::to_string(&envelope).map_err(io::Error::other)?;
         self.ws.send_text(&payload)?;
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let poll_ms = remaining.as_millis().clamp(1, 500) as i32;
+            if !self.ws.poll_readable(poll_ms)? {
+                continue;
+            }
             let raw = self.ws.recv_text()?;
             let message: Value = serde_json::from_str(&raw).map_err(io::Error::other)?;
             if message.get("id").and_then(Value::as_u64) == Some(id) {
@@ -1943,18 +1986,26 @@ impl CdpSession {
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("CDP {method} timed out"),
+            format!("CDP {method} timed out after {}ms", timeout.as_millis()),
         ))
     }
 
     fn eval_value(&mut self, expression: &str) -> io::Result<Value> {
-        let result = self.call(
+        self.eval_value_with_timeout(expression, default_eval_timeout_ms())
+    }
+
+    fn eval_value_with_timeout(&mut self, expression: &str, timeout_ms: u64) -> io::Result<Value> {
+        let clamped = timeout_ms.clamp(100, 120_000);
+        let result = self.call_session_with_timeout(
+            None,
             "Runtime.evaluate",
             json!({
                 "expression": expression,
                 "returnByValue": true,
                 "awaitPromise": true,
+                "timeout": clamped as f64,
             }),
+            Duration::from_millis(clamped + 2_000),
         )?;
         if let Some(exception) = result.get("exceptionDetails") {
             return Err(io::Error::other(format!("JS exception: {exception}")));
@@ -2232,7 +2283,14 @@ impl CdpSession {
 
         let nav = self.call("Page.navigate", json!({ "url": url }))?;
         if let Some(error_text) = nav.get("errorText").and_then(Value::as_str) {
-            return Err(io::Error::other(format!("Navigation failed: {error_text}")));
+            let cert_hint = if error_text.contains("ERR_CERT_") && !self.ignore_https_errors {
+                ". Retry navigate with ignore_https_errors: true for self-signed or local HTTPS certificates."
+            } else {
+                ""
+            };
+            return Err(io::Error::other(format!(
+                "Navigation failed: {error_text}{cert_hint}"
+            )));
         }
         self.wait_for_navigation(wait_ms, wait_until)?;
         let (final_url, title) = self.page_info()?;
@@ -3170,14 +3228,31 @@ impl CdpSession {
             }
             let _ = self.drain_events(Duration::from_millis(100));
         }
+        let target = if let Some(selector) = selector {
+            format!("selector {selector:?}")
+        } else if let Some(text) = text {
+            format!("text {text:?}")
+        } else {
+            "condition".to_owned()
+        };
+        let (url, title) = self.page_info().unwrap_or_default();
+        let snippet = self
+            .eval_isolated(
+                "((document.body && document.body.innerText) || '').replace(/\\s+/g, ' ').trim().slice(0, 240)",
+            )
+            .ok()
+            .and_then(|value| value.as_str().map(str::to_owned))
+            .unwrap_or_default();
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Wait condition timed out",
+            format!(
+                "Wait condition timed out after {timeout_ms}ms waiting for {target} (url: {url}, title: {title:?}, snippet: {snippet:?})"
+            ),
         ))
     }
 
-    fn eval(&mut self, expression: &str) -> io::Result<Value> {
-        let value = self.eval_value(expression)?;
+    fn eval(&mut self, expression: &str, timeout_ms: u64) -> io::Result<Value> {
+        let value = self.eval_value_with_timeout(expression, timeout_ms)?;
         Ok(json!({ "kind": "evaluated", "value": value }))
     }
 

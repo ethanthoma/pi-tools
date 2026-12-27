@@ -11,6 +11,7 @@ mod parallel_io;
 mod patch;
 
 const OUTPUT_BYTES_MAX: usize = 32 * 1024;
+const COMPLETE_BYTES_MAX: usize = 256 * 1024;
 const WINDOW_LINES_MAX: u32 = 1000;
 
 #[derive(Debug, Deserialize)]
@@ -92,8 +93,8 @@ enum Request {
         offset: u64,
         #[serde(default = "window_lines_default")]
         limit: u32,
-        #[serde(default = "output_bytes_default")]
-        max_bytes: usize,
+        #[serde(default)]
+        max_bytes: Option<usize>,
     },
     Edit {
         path: PathBuf,
@@ -205,10 +206,6 @@ fn window_lines_default() -> u32 {
     200
 }
 
-fn output_bytes_default() -> usize {
-    OUTPUT_BYTES_MAX
-}
-
 fn read_request() -> Result<Request> {
     let mut bytes = Vec::new();
     io::stdin().read_to_end(&mut bytes).map_err(operational)?;
@@ -224,7 +221,13 @@ fn execute(request: Request) -> Result<Response> {
             offset,
             limit,
             max_bytes,
-        } => read_file(&path, mode, offset, limit, max_bytes),
+        } => {
+            let budget = max_bytes.unwrap_or(match mode {
+                ReadMode::Window => OUTPUT_BYTES_MAX,
+                ReadMode::Complete => COMPLETE_BYTES_MAX,
+            });
+            read_file(&path, mode, offset, limit, budget)
+        }
         Request::Edit {
             path,
             revision,
@@ -336,12 +339,16 @@ fn line_ranges(content: &str) -> Vec<std::ops::Range<usize>> {
     ranges
 }
 
-pub(crate) fn read_budget_hint(size: usize, fallback: &str) -> String {
-    if size <= OUTPUT_BYTES_MAX {
+fn read_budget_hint_for(size: usize, ceiling: usize, fallback: &str) -> String {
+    if size <= ceiling {
         format!("Retry with max_bytes={size}.")
     } else {
-        format!("The limit is {OUTPUT_BYTES_MAX} bytes. {fallback}")
+        format!("The limit is {ceiling} bytes. {fallback}")
     }
+}
+
+pub(crate) fn read_budget_hint(size: usize, fallback: &str) -> String {
+    read_budget_hint_for(size, OUTPUT_BYTES_MAX, fallback)
 }
 
 fn read_file(
@@ -351,14 +358,22 @@ fn read_file(
     limit: u32,
     max_bytes: usize,
 ) -> Result<Response> {
-    if max_bytes == 0 || max_bytes > OUTPUT_BYTES_MAX {
-        return Err(Failure::new("invalid_budget", "max_bytes must be 1..32768"));
+    let ceiling = match mode {
+        ReadMode::Window => OUTPUT_BYTES_MAX,
+        ReadMode::Complete => COMPLETE_BYTES_MAX,
+    };
+    if max_bytes == 0 || max_bytes > ceiling {
+        return Err(Failure::new(
+            "invalid_budget",
+            format!("max_bytes must be 1..{ceiling}"),
+        ));
     }
     let (canonical_path, file, metadata) = open_regular_file(path)?;
     if matches!(mode, ReadMode::Complete) && metadata.len() > max_bytes as u64 {
         let size = metadata.len();
-        let hint = read_budget_hint(
+        let hint = read_budget_hint_for(
             usize::try_from(size).unwrap_or(usize::MAX),
+            COMPLETE_BYTES_MAX,
             "Use window mode for text or select fields with jq for JSON.",
         );
         return Err(Failure::new(
@@ -398,8 +413,9 @@ fn read_file(
         .ok_or_else(|| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))?;
     let size = snapshot.content.len();
     if matches!(mode, ReadMode::Complete) && size > max_bytes {
-        let hint = read_budget_hint(
+        let hint = read_budget_hint_for(
             size,
+            COMPLETE_BYTES_MAX,
             "Use window mode for text or select fields with jq for JSON.",
         );
         return Err(Failure::new(

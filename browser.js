@@ -338,7 +338,7 @@ export default function register_browser(pi) {
 				],
 				{
 					description:
-						"Send only fields for this operation. navigate: url, wait_ms, wait_until (settled|load|domcontentloaded|none), snapshot, format (markdown|text), main_only, max_chars, cdp_url, profile_dir, block_ads, auto_dismiss_dialogs, humanize, enable_console, allow_file, block_private_networks, allowed_origins. snapshot: format, main_only, include_images, max_chars. extract: spec (selector JSON). links/tables: limit. click: ref/selector, force, observe. hover: ref/selector. type/fill: ref/selector, text or secret_env, submit, observe. select: ref/selector, value or label, observe. check: ref/selector, checked, force, observe. upload: ref/selector, files, observe. press_key: key, observe. scroll: ref/selector (optional container), delta_x, delta_y. wait: selector, text, ms, timeout_ms. eval: expression. screenshot: full_page, ref/selector (clip), annotate (Set-of-Mark overlays). pdf: path, landscape, print_background, scale, page_ranges. downloads: wait_ms, clear. route: action (add|list|clear), url_pattern, mode (block|mock|headers), status, body, content_type, headers. console/network: clear. network_body: request_id, max_bytes. cookies: action (get|set|delete|clear), urls, cookies, name, url, domain, path. dialog: accept, prompt_text. new_tab: url. switch_tab/close_tab: target_id. reload: ignore_cache. viewport: width, height, mobile. actions: steps (array of browser request objects). metadata/tabs/back/forward/frames/close: no fields.",
+						"Browser operation. navigate: url, wait_ms, wait_until (settled|load|domcontentloaded|none), snapshot, format (markdown|text), main_only, max_chars, cdp_url, profile_dir, block_ads, auto_dismiss_dialogs, humanize, enable_console, allow_file, block_private_networks, allowed_origins, ignore_https_errors. snapshot: format, main_only, include_images, max_chars. extract: spec (selector JSON). links/tables: limit. click: ref/selector, force, observe. hover: ref/selector. type/fill: ref/selector, text or secret_env, submit, observe. select: ref/selector, value or label, observe. check: ref/selector, checked, force, observe. upload: ref/selector, files, observe. press_key: key, observe. scroll: ref/selector (optional container), delta_x, delta_y. wait: selector, text, ms, timeout_ms. eval: expression, timeout_ms. screenshot: full_page, ref/selector (clip), annotate (Set-of-Mark overlays). pdf: path, landscape, print_background, scale, page_ranges. downloads: wait_ms, clear. route: action (add|list|clear), url_pattern, mode (block|mock|headers), status, body, content_type, headers. console/network: clear. network_body: request_id, max_bytes. cookies: action (get|set|delete|clear), urls, cookies, name, url, domain, path. dialog: accept, prompt_text. new_tab: url. switch_tab/close_tab: target_id. reload: ignore_cache. viewport: width, height, mobile. actions: steps (array of browser request objects). metadata/tabs/back/forward/frames/close: no fields.",
 				},
 			),
 			url: Type.Optional(Type.String({ maxLength: 4096 })),
@@ -377,6 +377,12 @@ export default function register_browser(pi) {
 			block_private_networks: Type.Optional(Type.Boolean()),
 			allowed_origins: Type.Optional(
 				Type.Array(Type.String({ maxLength: 512 }), { maxItems: 64 }),
+			),
+			ignore_https_errors: Type.Optional(
+				Type.Boolean({
+					description:
+						"Ignore TLS certificate errors (useful for self-signed or local/Tailscale HTTPS servers)",
+				}),
 			),
 			max_chars: Type.Optional(Type.Integer({ minimum: 256, maximum: 32000 })),
 			max_bytes: Type.Optional(Type.Integer({ minimum: 256, maximum: 65536 })),
@@ -418,9 +424,9 @@ export default function register_browser(pi) {
 			timeout_ms: Type.Optional(
 				Type.Integer({
 					minimum: 100,
-					maximum: 30000,
+					maximum: 120000,
 					description:
-						"Client response deadline in milliseconds. For wait, sets the condition timeout instead.",
+						"Deadline in milliseconds (condition timeout for wait, JS timeout for eval, or client deadline for other operations).",
 				}),
 			),
 			expression: Type.Optional(Type.String({ maxLength: 16384 })),
@@ -495,47 +501,232 @@ export default function register_browser(pi) {
 			),
 		}),
 		async execute(_id, params, signal, _on_update, context) {
-			const { timeout_ms, ...request } = params;
-			const waiting = request.operation === "wait";
+			/** @type {Record<string, Set<string>>} */
+			const operation_fields = {
+				navigate: new Set([
+					"operation",
+					"url",
+					"wait_ms",
+					"wait_until",
+					"snapshot",
+					"format",
+					"main_only",
+					"max_chars",
+					"chromium",
+					"cdp_url",
+					"profile_dir",
+					"block_ads",
+					"auto_dismiss_dialogs",
+					"humanize",
+					"enable_console",
+					"allow_file",
+					"block_private_networks",
+					"allowed_origins",
+					"ignore_https_errors",
+				]),
+				snapshot: new Set([
+					"operation",
+					"max_chars",
+					"format",
+					"main_only",
+					"include_images",
+				]),
+				extract: new Set(["operation", "spec"]),
+				links: new Set(["operation", "limit"]),
+				tables: new Set(["operation", "limit"]),
+				metadata: new Set(["operation"]),
+				click: new Set(["operation", "ref", "selector", "force", "observe"]),
+				hover: new Set(["operation", "ref", "selector"]),
+				type: new Set([
+					"operation",
+					"ref",
+					"selector",
+					"text",
+					"secret_env",
+					"submit",
+					"observe",
+				]),
+				fill: new Set([
+					"operation",
+					"ref",
+					"selector",
+					"text",
+					"secret_env",
+					"submit",
+					"observe",
+				]),
+				select: new Set([
+					"operation",
+					"ref",
+					"selector",
+					"value",
+					"label",
+					"observe",
+				]),
+				check: new Set([
+					"operation",
+					"ref",
+					"selector",
+					"checked",
+					"force",
+					"observe",
+				]),
+				press_key: new Set(["operation", "key", "observe"]),
+				scroll: new Set(["operation", "ref", "selector", "delta_x", "delta_y"]),
+				wait: new Set(["operation", "selector", "text", "ms", "timeout_ms"]),
+				eval: new Set(["operation", "expression", "timeout_ms"]),
+				screenshot: new Set([
+					"operation",
+					"full_page",
+					"ref",
+					"selector",
+					"annotate",
+				]),
+				pdf: new Set([
+					"operation",
+					"path",
+					"landscape",
+					"print_background",
+					"scale",
+					"page_ranges",
+				]),
+				downloads: new Set(["operation", "wait_ms", "clear"]),
+				route: new Set([
+					"operation",
+					"action",
+					"url_pattern",
+					"mode",
+					"status",
+					"body",
+					"content_type",
+					"headers",
+				]),
+				console: new Set(["operation", "clear"]),
+				network: new Set(["operation", "clear"]),
+				network_body: new Set(["operation", "request_id", "max_bytes"]),
+				cookies: new Set([
+					"operation",
+					"action",
+					"urls",
+					"cookies",
+					"name",
+					"url",
+					"domain",
+					"path",
+				]),
+				upload: new Set(["operation", "ref", "selector", "files", "observe"]),
+				dialog: new Set(["operation", "accept", "prompt_text"]),
+				tabs: new Set(["operation"]),
+				new_tab: new Set(["operation", "url"]),
+				switch_tab: new Set(["operation", "target_id"]),
+				close_tab: new Set(["operation", "target_id"]),
+				back: new Set(["operation"]),
+				forward: new Set(["operation"]),
+				reload: new Set(["operation", "ignore_cache"]),
+				viewport: new Set(["operation", "width", "height", "mobile"]),
+				frames: new Set(["operation"]),
+				actions: new Set(["operation", "steps"]),
+				close: new Set(["operation"]),
+			};
+			const schema_fields = new Set(
+				Object.values(operation_fields).flatMap((fields) => [...fields]),
+			);
+			const optional_nonempty_strings = new Set([
+				"cdp_url",
+				"profile_dir",
+				"ref",
+				"selector",
+				"secret_env",
+				"value",
+				"label",
+				"prompt_text",
+				"page_ranges",
+				"url_pattern",
+				"content_type",
+				"name",
+				"domain",
+				"format",
+				"wait_until",
+				"action",
+				"mode",
+			]);
 			/**
-			 * @param {Record<string, unknown>} step
+			 * @param {Record<string, unknown>} raw_step
 			 * @returns {Record<string, unknown>}
 			 */
-			const normalize_step = (step) => {
-				if (step.operation === "navigate" && step.chromium === undefined) {
-					return { ...step, chromium };
+			const normalize_step = (raw_step) => {
+				const op =
+					typeof raw_step.operation === "string" ? raw_step.operation : "";
+				const allowed = operation_fields[op];
+				/** @type {Record<string, unknown>} */
+				const step = {};
+				for (const [key, value] of Object.entries(raw_step)) {
+					if (value === undefined) continue;
+					// Strip sibling-operation schema fields populated with defaults by strict-JSON models,
+					// while preserving truly unknown fields so the daemon still catches typos.
+					if (allowed && schema_fields.has(key) && !allowed.has(key)) continue;
+					if (value === "" && optional_nonempty_strings.has(key)) continue;
+					if (op === "wait" && key === "text" && value === "") continue;
+					if (
+						op === "cookies" &&
+						(key === "url" || key === "path") &&
+						value === ""
+					) {
+						continue;
+					}
+					if (
+						(op === "navigate" || op === "snapshot") &&
+						key === "max_chars" &&
+						value === 0
+					) {
+						continue;
+					}
+					step[key] = value;
 				}
-				if (step.operation === "upload" && Array.isArray(step.files)) {
-					return {
-						...step,
-						files: step.files.map((item) =>
-							typeof item === "string"
-								? resolve_upload_path(context.cwd, item)
-								: item,
-						),
-					};
+				if (
+					op === "wait" &&
+					step.ms === 0 &&
+					(step.selector !== undefined || step.text !== undefined)
+				) {
+					delete step.ms;
 				}
-				if (step.operation === "pdf" && typeof step.path === "string") {
-					return {
-						...step,
-						path: resolve_upload_path(context.cwd, step.path),
-					};
+				if (op === "navigate" && step.chromium === undefined) {
+					step.chromium = chromium;
+				}
+				if (op === "upload" && Array.isArray(step.files)) {
+					step.files = step.files.map((item) =>
+						typeof item === "string"
+							? resolve_upload_path(context.cwd, item)
+							: item,
+					);
+				}
+				if (op === "pdf" && typeof step.path === "string") {
+					step.path = resolve_upload_path(context.cwd, step.path);
+				}
+				if (op === "actions" && Array.isArray(step.steps)) {
+					step.steps = step.steps.map((child) =>
+						child && typeof child === "object"
+							? normalize_step(/** @type {Record<string, unknown>} */ (child))
+							: child,
+					);
 				}
 				return step;
 			};
-			/** @type {Record<string, unknown>} */
-			let payload = normalize_step(request);
-			if (request.operation === "actions" && Array.isArray(request.steps)) {
-				payload = {
-					...request,
-					steps: request.steps.map((step) =>
-						step && typeof step === "object" ? normalize_step(step) : step,
-					),
-				};
-			}
-			const reply = await worker.call(waiting ? params : payload, {
+			const payload = normalize_step(params);
+			const op = typeof params.operation === "string" ? params.operation : "";
+			const requested_timeout =
+				typeof params.timeout_ms === "number" && params.timeout_ms > 0
+					? params.timeout_ms
+					: undefined;
+			const call_timeout_ms =
+				op === "eval" && requested_timeout !== undefined
+					? Math.max(45_000, requested_timeout + 10_000)
+					: op === "wait"
+						? Math.max(45_000, (requested_timeout ?? 10_000) + 10_000)
+						: (requested_timeout ?? 45_000);
+			const reply = await worker.call(payload, {
 				signal,
-				timeout_ms: waiting ? 45_000 : (timeout_ms ?? 45_000),
+				timeout_ms: call_timeout_ms,
 			});
 			if (!reply.ok) {
 				const err = {

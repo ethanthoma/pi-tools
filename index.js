@@ -774,14 +774,17 @@ export default function register(pi) {
 			);
 		},
 		async execute(_id, params, signal, _on_update, context) {
-			const { root, include, exclude, hidden, ...options } = params;
+			const { root, include, exclude, hidden, cursor, ...options } = params;
+			const trimmed_cursor =
+				typeof cursor === "string" && cursor.trim() !== "" ? cursor : undefined;
 			return tool_result(
 				await request(
 					{
 						...options,
+						...(trimmed_cursor ? { cursor: trimmed_cursor } : {}),
 						operation: "find",
 						scope: {
-							root: absolute_path(context.cwd, root ?? "."),
+							root: absolute_path(context.cwd, root?.trim() || "."),
 							include,
 							exclude,
 							hidden,
@@ -821,14 +824,17 @@ export default function register(pi) {
 		}),
 		outputSchema: Type.Union([searched_schema, failure_schema]),
 		async execute(_id, params, signal, _on_update, context) {
-			const { root, include, exclude, hidden, ...options } = params;
+			const { root, include, exclude, hidden, cursor, ...options } = params;
+			const trimmed_cursor =
+				typeof cursor === "string" && cursor.trim() !== "" ? cursor : undefined;
 			return tool_result(
 				await request(
 					{
 						...options,
+						...(trimmed_cursor ? { cursor: trimmed_cursor } : {}),
 						operation: "search",
 						scope: {
-							root: absolute_path(context.cwd, root ?? "."),
+							root: absolute_path(context.cwd, root?.trim() || "."),
 							include,
 							exclude,
 							hidden,
@@ -844,12 +850,12 @@ export default function register(pi) {
 		name: "read",
 		label: "Read",
 		description:
-			"Read UTF-8 text of any size with a revision and exact, unannotated structured content. Window mode streams and indexes files in parallel across all cores, returning whole lines within 32 KiB and at most 1000 lines, with next_line for continuation. Complete mode returns the entire file or a size error, never partial content. Images use Pi's built-in reader.",
+			"Read UTF-8 text of any size with a revision and exact, unannotated structured content. Window mode streams and indexes files in parallel across all cores, returning whole lines within 32 KiB and at most 1000 lines, with next_line for continuation. Complete mode returns the entire file up to 256 KiB or a size error, never partial content. Images use Pi's built-in reader.",
 		promptSnippet: "Read text with revisions, explicit completeness, or images",
 		promptGuidelines: [
 			"Use read instead of shell cat, sed, head, or tail to inspect files of any size (via offset/limit). Batch multiple reads and searches in codemode instead of chaining shell commands.",
 			"Read relevant content before editing and copy its revision. Search revisions also cover the lines returned in a match. In codemode, read returns an object: use result.content, not the whole result, as file text. Check kind and complete before parsing a whole document.",
-			"Use read mode=complete for JSON up to 32 KiB. For larger JSON, use jq to select fields instead of parsing partial windows. Window reads return next_line without adding annotations to content.",
+			"Use read mode=complete for whole files or JSON up to 256 KiB. For larger files, use window mode or jq for JSON. Window reads return next_line without adding annotations to content.",
 		],
 		parameters: Type.Object({
 			path: Type.String(),
@@ -858,7 +864,7 @@ export default function register(pi) {
 			),
 			offset: Type.Optional(line),
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
-			max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 32768 })),
+			max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 262144 })),
 		}),
 		outputSchema: Type.Union([text_schema, failure_schema, image_schema]),
 		async execute(id, params, signal, on_update, context) {

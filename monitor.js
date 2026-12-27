@@ -1207,6 +1207,16 @@ export default function register_monitor(pi) {
 	const controls = request_schemas.filter(
 		(schema) => schema.properties.operation.const !== "run",
 	);
+	const control_fields = new Set([
+		"operation",
+		"id",
+		"offset",
+		"tail",
+		"max_bytes",
+		"limit",
+		"after_sequence",
+		"older_than_days",
+	]);
 	for (const run of [true, false])
 		pi.registerTool({
 			name: run ? "monitor" : "monitor_control",
@@ -1214,7 +1224,7 @@ export default function register_monitor(pi) {
 			label: run ? "Monitor" : "Monitor control",
 			description: run
 				? "Run one command. At capacity it queues fairly across sessions. Use service:true for persistent servers. yield_ms:0 returns immediately. Literal conditions match streaming output, regex matches complete lines. Readiness, failure, reset and completion wake this session without polling. No PTY/stdin. Jobs survive reloads and session switches."
-				: "Inspect and manage retained monitor jobs in this session. List shows capacity. Cancel stops queued or running jobs. Forget deletes a completed job. Prune deletes old completions across sessions. Supply only fields for the selected operation.",
+				: "Inspect and manage retained monitor jobs in this session. List shows capacity. Cancel stops queued or running jobs. Forget deletes a completed job. Prune deletes old completions across sessions.",
 			promptSnippet: run
 				? "Run long commands and receive event notifications"
 				: "Inspect or cancel queued and running jobs",
@@ -1271,13 +1281,33 @@ export default function register_monitor(pi) {
 						true,
 					);
 				}
-				if (!Value.Check(schema, parameters)) {
-					const first = Value.Errors(schema, parameters)[0];
+				/** @type {Record<string, unknown>} */
+				let effective = /** @type {Record<string, unknown>} */ (parameters);
+				if (!run && parameters && typeof parameters === "object") {
+					const allowed = new Set(Object.keys(schema.properties));
+					/** @type {Record<string, unknown>} */
+					const filtered = {};
+					for (const [key, value] of Object.entries(parameters)) {
+						if (value === undefined) continue;
+						if (control_fields.has(key) && !allowed.has(key)) continue;
+						if (
+							parameters.operation === "status" &&
+							key === "id" &&
+							value === ""
+						) {
+							continue;
+						}
+						filtered[key] = value;
+					}
+					effective = filtered;
+				}
+				if (!Value.Check(schema, effective)) {
+					const first = Value.Errors(schema, effective)[0];
 					const field = first?.instancePath?.replace(/^\//, "") || "request";
 					const detail = !first
 						? "Use only the fields and bounds accepted by the selected monitor operation"
 						: first.message === "schema is false"
-							? `Field '${field}' is not allowed for operation '${/** @type {any} */ (parameters)?.operation ?? "unknown"}'`
+							? `Field '${field}' is not allowed for operation '${/** @type {any} */ (effective)?.operation ?? "unknown"}'`
 							: `${field}: ${first.message}`;
 					return response(
 						{
@@ -1291,7 +1321,7 @@ export default function register_monitor(pi) {
 						true,
 					);
 				}
-				const operation = execute(parameters, ctx, signal, call_id);
+				const operation = execute(effective, ctx, signal, call_id);
 				inflight.add(operation);
 				let result;
 				try {

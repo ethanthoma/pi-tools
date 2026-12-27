@@ -127,7 +127,7 @@ fn check_read_contract(source: &str, limit: u32, budget: usize) -> TestResult {
                     error
                         .message
                         .contains(&format!("Retry with max_bytes={}", source.len())),
-                    source.len() <= OUTPUT_BYTES_MAX
+                    source.len() <= COMPLETE_BYTES_MAX
                 );
             }
             other => panic!("Complete read violated the byte budget: {other:?}"),
@@ -477,7 +477,36 @@ fn streaming_read_handles_multi_slab_files_and_cache_hits() -> TestResult {
     };
     assert_eq!(content, format!("patched\n{line}"));
     assert_eq!(
-        read_file(&path, ReadMode::Complete, 1, 1, OUTPUT_BYTES_MAX)
+        read_file(&path, ReadMode::Complete, 1, 1, COMPLETE_BYTES_MAX)
+            .err()
+            .ok_or("Expected read_too_large")?
+            .error,
+        "read_too_large"
+    );
+    Ok(())
+}
+
+#[test]
+fn complete_read_supports_files_up_to_complete_budget() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let medium_path = directory.path().join("medium.rs");
+    let medium = "fn item() {}\n".repeat(4000);
+    assert!(medium.len() > OUTPUT_BYTES_MAX && medium.len() <= COMPLETE_BYTES_MAX);
+    fs::write(&medium_path, &medium)?;
+
+    let Response::Read {
+        content, complete, ..
+    } = read_file(&medium_path, ReadMode::Complete, 1, 1, COMPLETE_BYTES_MAX)?
+    else {
+        return Err("Expected complete read".into());
+    };
+    assert!(complete);
+    assert_eq!(content, medium);
+
+    let huge_path = directory.path().join("huge.rs");
+    fs::write(&huge_path, "x\n".repeat(COMPLETE_BYTES_MAX / 2 + 16))?;
+    assert_eq!(
+        read_file(&huge_path, ReadMode::Complete, 1, 1, COMPLETE_BYTES_MAX)
             .err()
             .ok_or("Expected read_too_large")?
             .error,

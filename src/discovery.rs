@@ -742,7 +742,12 @@ pub(crate) fn find(request: FindRequest) -> Result<FindPage> {
         })
         .collect();
     ranked.sort_unstable();
-    let start = match &request.cursor {
+    let start = match request
+        .cursor
+        .as_deref()
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+    {
         Some(cursor) => cursor_number(cursor_parts(cursor, &inventory.fingerprint, 2)?[1])?,
         None => 0,
     };
@@ -798,7 +803,7 @@ struct SearchPosition {
 
 impl SearchPosition {
     fn parse(cursor: Option<&str>, fingerprint: &str, file_count: usize) -> Result<Self> {
-        let position = match cursor {
+        let position = match cursor.map(str::trim).filter(|cursor| !cursor.is_empty()) {
             Some(cursor) => {
                 let parts = cursor_parts(cursor, fingerprint, 5)?;
                 Self {

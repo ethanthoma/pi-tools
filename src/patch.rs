@@ -236,21 +236,74 @@ fn myers_levenshtein<'a>(mut a: &'a [u8], mut b: &'a [u8]) -> usize {
     myers_levenshtein(&a[..64], &b[..b.len().min(96)]) + b.len().saturating_sub(a.len())
 }
 
-fn closest_hunk_hint(lines: &[String], needle: &[String]) -> Option<(usize, usize)> {
-    let first = needle.iter().find(|l| !l.trim().is_empty())?;
+struct HunkHint {
+    start_index: usize,
+    first_distance: usize,
+    first_mismatch: Option<(usize, String, Option<String>)>,
+}
+
+fn truncate_preview(line: &str) -> String {
+    let mut out: String = line.chars().take(120).collect();
+    if line.chars().count() > 120 {
+        out.push('…');
+    }
+    out
+}
+
+fn closest_hunk_hint(lines: &[String], needle: &[String]) -> Option<HunkHint> {
+    let (first_offset, first) = needle
+        .iter()
+        .enumerate()
+        .find(|(_, line)| !line.trim().is_empty())?;
     let target = first.trim().as_bytes();
-    let mut best: Option<(usize, usize)> = None;
+    let max_first_dist = (target.len() / 2).max(4);
+    let mut best: Option<((usize, usize, usize), usize, usize)> = None;
     for (idx, line) in lines.iter().enumerate() {
         let candidate = line.trim().as_bytes();
         if candidate.is_empty() {
             continue;
         }
-        let dist = myers_levenshtein(target, candidate);
-        if best.is_none_or(|(_, d)| dist < d) {
-            best = Some((idx + 1, dist));
+        let first_dist = myers_levenshtein(target, candidate);
+        if first_dist > max_first_dist {
+            continue;
+        }
+        let start_index = idx.saturating_sub(first_offset);
+        let check_len = needle.len().min(12);
+        let mut mismatches = 0_usize;
+        let mut total_dist = 0_usize;
+        for (offset, expected) in needle.iter().take(check_len).enumerate() {
+            match lines.get(start_index + offset) {
+                Some(actual) if actual.trim_end() == expected.trim_end() => {}
+                Some(actual) => {
+                    mismatches += 1;
+                    total_dist +=
+                        myers_levenshtein(expected.trim().as_bytes(), actual.trim().as_bytes());
+                }
+                None => {
+                    mismatches += 1;
+                    total_dist += expected.len().max(1);
+                }
+            }
+        }
+        let score = (mismatches, first_dist, total_dist);
+        if best.is_none_or(|(best_score, _, _)| score < best_score) {
+            best = Some((score, start_index, first_dist));
         }
     }
-    best.filter(|(_, dist)| *dist <= (target.len() / 2).max(4))
+    let (_, start_index, first_distance) = best?;
+    let first_mismatch = needle.iter().enumerate().find_map(|(offset, expected)| {
+        let actual = lines.get(start_index + offset);
+        if actual.is_some_and(|line| line.trim_end() == expected.trim_end()) {
+            None
+        } else {
+            Some((offset, expected.clone(), actual.cloned()))
+        }
+    });
+    Some(HunkHint {
+        start_index,
+        first_distance,
+        first_mismatch,
+    })
 }
 
 #[test]
@@ -336,11 +389,44 @@ fn apply_hunks(path: &Path, content: &str, hunks: &[Hunk]) -> Result<String> {
         match matches.as_slice() {
             [] => {
                 let hint = closest_hunk_hint(&lines, &hunk.old_lines)
-                    .map(|(line_no, dist)| {
-                        format!(
-                            " (closest match near line {line_no}, edit distance {dist})\n{}",
-                            context(line_no.saturating_sub(1))
-                        )
+                    .map(|hint| {
+                        let start_line = hint.start_index + 1;
+                        let detail = match &hint.first_mismatch {
+                            Some((offset, expected, actual)) => {
+                                let file_line = hint.start_index + offset + 1;
+                                let exp = truncate_preview(expected);
+                                let act = actual
+                                    .as_deref()
+                                    .map(truncate_preview)
+                                    .unwrap_or_else(|| "<EOF>".to_owned());
+                                if *offset == 0 && hint.first_distance > 0 {
+                                    format!(
+                                        " (closest match near line {start_line}, edit distance {}; expected {exp:?}, found {act:?})",
+                                        hint.first_distance
+                                    )
+                                } else {
+                                    format!(
+                                        " (closest match near line {start_line}; first mismatch at hunk line {} / file line {file_line}: expected {exp:?}, found {act:?})",
+                                        offset + 1
+                                    )
+                                }
+                            }
+                            None => format!(
+                                " (closest match near line {start_line}, edit distance {})",
+                                hint.first_distance
+                            ),
+                        };
+                        let focus = hint
+                            .first_mismatch
+                            .as_ref()
+                            .map_or(hint.start_index, |(offset, _, _)| hint.start_index + offset);
+                        let snippet_start = focus.saturating_sub(2);
+                        let snippet_end = (focus + 3).min(lines.len());
+                        let snippet = (snippet_start..snippet_end)
+                            .map(|idx| format!("{} | {}", idx + 1, truncate_preview(&lines[idx])))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        format!("{detail}\n{snippet}")
                     })
                     .unwrap_or_default();
                 return Err(Failure::new(
@@ -570,6 +656,32 @@ mod patch_tests {
         assert_eq!(err.error, "hardlinked_file");
         assert!(!dir.path().join("should_not_exist.txt").exists());
         assert_eq!(fs::read_to_string(&linked)?, "a\n");
+        Ok(())
+    }
+
+    #[test]
+    fn patch_not_found_pinpoints_first_diverging_line_when_header_matches()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let file = dir.path().join("sample.rs");
+        fs::write(
+            &file,
+            "mod tests {\n    use super::*;\n    let actual = 42;\n}\n",
+        )?;
+        let Err(err) = apply_patch(PatchRequest {
+            root: dir.path().to_owned(),
+            patch: "*** Begin Patch\n*** Update File: sample.rs\n@@\n mod tests {\n     use super::*;\n-    let actual = 99;\n+    let actual = 100;\n*** End Patch\n"
+                .to_owned(),
+        }) else {
+            panic!("diverging hunk should fail");
+        };
+        assert_eq!(err.error, "patch_not_found");
+        assert!(
+            err.message
+                .contains("first mismatch at hunk line 3 / file line 3")
+        );
+        assert!(err.message.contains("let actual = 99;"));
+        assert!(err.message.contains("let actual = 42;"));
         Ok(())
     }
 }

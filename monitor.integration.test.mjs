@@ -352,15 +352,32 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 			).error,
 			"unknown_monitor",
 		);
+		const noisy_status = await current.monitor({
+			operation: "status",
+			id: "",
+			tail: true,
+			max_bytes: 80,
+			after_sequence: 0,
+			older_than_days: 0,
+		});
+		assert.equal(noisy_status.kind, "jobs");
+		const noisy_read = await current.monitor({
+			operation: "read",
+			id: fast.id,
+			tail: true,
+			offset: 0,
+			max_bytes: 64,
+			limit: 1,
+			after_sequence: 0,
+			older_than_days: 0,
+		});
+		assert.equal(noisy_read.kind, "log");
 		const invalid_status = await current.monitor({
 			operation: "status",
-			max_bytes: 80,
+			bogus: 80,
 		});
 		assert.equal(invalid_status.error, "invalid_request");
-		assert.match(
-			invalid_status.message,
-			/max_bytes.*operation, id, offset, limit/,
-		);
+		assert.match(invalid_status.message, /bogus.*operation, id, offset, limit/);
 		await current.monitor({ operation: "forget", id: fast.id });
 		await assert.rejects(access(fast.log_path), { code: "ENOENT" });
 
