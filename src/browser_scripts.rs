@@ -8,6 +8,7 @@ const SAFE_ENV_EXACT: &[&str] = &[
     "LOGNAME",
     "PATH",
     "LANG",
+    "LANGUAGE",
     "LC_ALL",
     "LC_CTYPE",
     "TZ",

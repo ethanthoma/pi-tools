@@ -952,7 +952,6 @@ impl CdpSession {
             json!({
                 "frameId": frame_id,
                 "worldName": "pi-browser",
-                "grantUniveralAccess": true,
             }),
         )?;
         let ctx_id = created
@@ -1819,6 +1818,50 @@ impl CdpSession {
         Ok(json!({ "kind": "hovered", "x": x, "y": y }))
     }
 
+    fn human_pause(&mut self, min_ms: f64, max_ms: f64) {
+        if !self.humanize {
+            return;
+        }
+        let span = (max_ms - min_ms).max(0.0);
+        let delay = (min_ms + self.next_rand() * span).clamp(min_ms, max_ms) as u64;
+        if delay > 0 {
+            std::thread::sleep(Duration::from_millis(delay));
+        }
+    }
+
+    fn dispatch_typed_char(&mut self, ch: char) -> io::Result<()> {
+        let mut buf = [0_u8; 4];
+        let s = ch.encode_utf8(&mut buf);
+        if let Some((code, vk, modifiers)) = ascii_key_spec(ch) {
+            let _ = self.call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyDown",
+                    "key": s,
+                    "text": s,
+                    "unmodifiedText": s,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "modifiers": modifiers,
+                }),
+            )?;
+            self.human_pause(16.0, 48.0);
+            let _ = self.call(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": "keyUp",
+                    "key": s,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "modifiers": modifiers,
+                }),
+            )?;
+        } else {
+            let _ = self.call("Input.insertText", json!({ "text": s }))?;
+        }
+        Ok(())
+    }
+
     fn clear_focused_element(&mut self, target: &Value) -> io::Result<()> {
         // Select all (Ctrl+A) and Backspace via trusted CDP input events.
         let _ = self.call(
@@ -1831,6 +1874,7 @@ impl CdpSession {
                 "modifiers": 2,
             }),
         );
+        self.human_pause(22.0, 55.0);
         let _ = self.call(
             "Input.dispatchKeyEvent",
             json!({
@@ -1841,8 +1885,10 @@ impl CdpSession {
                 "modifiers": 2,
             }),
         );
+        self.human_pause(45.0, 105.0);
         let _ = self.press_key_raw("Backspace");
-        // Fallback clear for inputs where Ctrl+A did not clear (e.g. non-text inputs).
+        self.human_pause(55.0, 120.0);
+        // Fallback clear only when Ctrl+A + Backspace left content behind (e.g. non-text inputs).
         if let Ok(object_id) = self.resolve_isolated_object(target) {
             let _ = self.call(
                 "Runtime.callFunctionOn",
@@ -1901,12 +1947,10 @@ impl CdpSession {
         if clear_first {
             self.clear_focused_element(&target)?;
         }
-        if !is_secret && self.humanize && actual_text.chars().count() <= 200 {
+        if self.humanize && actual_text.chars().count() <= 200 {
             for ch in actual_text.chars() {
-                let mut buf = [0_u8; 4];
-                let s = ch.encode_utf8(&mut buf);
-                let _ = self.call("Input.insertText", json!({ "text": s }))?;
-                let tempo = (42.0 + self.pink.next() * 28.0).clamp(18.0, 95.0);
+                self.dispatch_typed_char(ch)?;
+                let tempo = (32.0 + self.pink.next() * 24.0).clamp(14.0, 80.0);
                 let boundary_pause = if ch == ' ' || ch == '.' || ch == ',' {
                     35.0 + self.next_rand() * 55.0
                 } else {
@@ -1918,6 +1962,7 @@ impl CdpSession {
             let _ = self.call("Input.insertText", json!({ "text": actual_text }))?;
         }
         if submit {
+            self.human_pause(60.0, 140.0);
             self.press_key_raw("Enter")?;
         }
         let changes = self.finish_action_observation(obs);
@@ -1950,8 +1995,7 @@ impl CdpSession {
         let target = self.resolve_target_node(ref_id, selector)?;
         let _ = self.call("DOM.scrollIntoViewIfNeeded", target.clone());
         let object_id = self.resolve_isolated_object(&target)?;
-        let obs = self.begin_action_observation(observe);
-        let result = self.call(
+        let lookup = self.call(
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
@@ -1964,34 +2008,104 @@ impl CdpSession {
                     if (this.tagName !== "SELECT") {
                         return { error: "Target element is not a <select>" };
                     }
-                    const opts = Array.from(this.options);
-                    const found = opts.find((o) => !o.disabled && (
+                    const enabled = Array.from(this.options).filter((o) => !o.disabled);
+                    const targetPos = enabled.findIndex((o) =>
                         (wantValue !== null && o.value === wantValue) ||
                         (wantLabel !== null && o.text.trim() === wantLabel.trim())
-                    ));
-                    if (!found) {
+                    );
+                    if (targetPos < 0) {
                         return { error: "Matching enabled option not found" };
                     }
-                    this.value = found.value;
-                    found.selected = true;
-                    this.dispatchEvent(new Event("input", { bubbles: true }));
-                    this.dispatchEvent(new Event("change", { bubbles: true }));
-                    return { value: found.value, label: found.text.trim() };
+                    const currentPos = enabled.findIndex((o) => o.selected);
+                    const found = enabled[targetPos];
+                    return {
+                        value: found.value,
+                        label: found.text.trim(),
+                        delta: currentPos >= 0 ? targetPos - currentPos : null,
+                        already: currentPos === targetPos,
+                    };
                 }"#,
             }),
         )?;
-        let val = result
+        let info = lookup
             .get("result")
             .and_then(|r| r.get("value"))
             .unwrap_or(&Value::Null);
-        if let Some(err) = val.get("error").and_then(Value::as_str) {
+        if let Some(err) = info.get("error").and_then(Value::as_str) {
             return Err(io::Error::other(err));
+        }
+        let want_value = info
+            .get("value")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let want_label = info
+            .get("label")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        if info.get("already").and_then(Value::as_bool) == Some(true) {
+            return Ok(json!({
+                "kind": "selected",
+                "value": want_value,
+                "label": want_label,
+            }));
+        }
+
+        let obs = self.begin_action_observation(observe);
+        let mut applied_trusted = false;
+        if self.humanize
+            && let Some(delta) = info.get("delta").and_then(Value::as_i64)
+            && delta.abs() <= 25
+            && self.call("DOM.focus", target.clone()).is_ok()
+        {
+            self.human_pause(35.0, 85.0);
+            let arrow = if delta > 0 { "ArrowDown" } else { "ArrowUp" };
+            let mut key_ok = true;
+            for _ in 0..delta.abs() {
+                if self.press_key_raw(arrow).is_err() {
+                    key_ok = false;
+                    break;
+                }
+                self.human_pause(30.0, 75.0);
+            }
+            if key_ok {
+                let verify = self.call(
+                    "Runtime.callFunctionOn",
+                    json!({
+                        "objectId": object_id,
+                        "returnByValue": true,
+                        "functionDeclaration": "function() { return this.value; }",
+                    }),
+                );
+                if let Ok(res) = verify
+                    && res.pointer("/result/value").and_then(Value::as_str)
+                        == Some(want_value.as_str())
+                {
+                    applied_trusted = true;
+                }
+            }
+        }
+        if !applied_trusted {
+            let _ = self.call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "objectId": object_id,
+                    "arguments": [{ "value": want_value }],
+                    "returnByValue": true,
+                    "functionDeclaration": r#"function(val) {
+                        this.value = val;
+                        this.dispatchEvent(new Event("input", { bubbles: true }));
+                        this.dispatchEvent(new Event("change", { bubbles: true }));
+                    }"#,
+                }),
+            )?;
         }
         let changes = self.finish_action_observation(obs);
         let mut out = json!({
             "kind": "selected",
-            "value": val.get("value").and_then(Value::as_str).unwrap_or(""),
-            "label": val.get("label").and_then(Value::as_str).unwrap_or(""),
+            "value": want_value,
+            "label": want_label,
         });
         if let Some(delta) = changes
             && let Some(obj) = out.as_object_mut()
@@ -2086,6 +2200,7 @@ impl CdpSession {
                 "windowsVirtualKeyCode": vk,
             }),
         )?;
+        self.human_pause(20.0, 58.0);
         let _ = self.call(
             "Input.dispatchKeyEvent",
             json!({
@@ -2414,6 +2529,110 @@ impl CdpSession {
             walk(root, &mut frames);
         }
         Ok(json!({ "kind": "frames", "frames": frames }))
+    }
+}
+
+/// Map printable ASCII characters to US-layout `(code, windowsVirtualKeyCode, modifiers)`
+/// so humanized typing dispatches real trusted `keyDown`/`keyUp` events.
+fn ascii_key_spec(ch: char) -> Option<(&'static str, i32, i32)> {
+    const SHIFT: i32 = 8;
+    match ch {
+        'a' => Some(("KeyA", 65, 0)),
+        'b' => Some(("KeyB", 66, 0)),
+        'c' => Some(("KeyC", 67, 0)),
+        'd' => Some(("KeyD", 68, 0)),
+        'e' => Some(("KeyE", 69, 0)),
+        'f' => Some(("KeyF", 70, 0)),
+        'g' => Some(("KeyG", 71, 0)),
+        'h' => Some(("KeyH", 72, 0)),
+        'i' => Some(("KeyI", 73, 0)),
+        'j' => Some(("KeyJ", 74, 0)),
+        'k' => Some(("KeyK", 75, 0)),
+        'l' => Some(("KeyL", 76, 0)),
+        'm' => Some(("KeyM", 77, 0)),
+        'n' => Some(("KeyN", 78, 0)),
+        'o' => Some(("KeyO", 79, 0)),
+        'p' => Some(("KeyP", 80, 0)),
+        'q' => Some(("KeyQ", 81, 0)),
+        'r' => Some(("KeyR", 82, 0)),
+        's' => Some(("KeyS", 83, 0)),
+        't' => Some(("KeyT", 84, 0)),
+        'u' => Some(("KeyU", 85, 0)),
+        'v' => Some(("KeyV", 86, 0)),
+        'w' => Some(("KeyW", 87, 0)),
+        'x' => Some(("KeyX", 88, 0)),
+        'y' => Some(("KeyY", 89, 0)),
+        'z' => Some(("KeyZ", 90, 0)),
+        'A' => Some(("KeyA", 65, SHIFT)),
+        'B' => Some(("KeyB", 66, SHIFT)),
+        'C' => Some(("KeyC", 67, SHIFT)),
+        'D' => Some(("KeyD", 68, SHIFT)),
+        'E' => Some(("KeyE", 69, SHIFT)),
+        'F' => Some(("KeyF", 70, SHIFT)),
+        'G' => Some(("KeyG", 71, SHIFT)),
+        'H' => Some(("KeyH", 72, SHIFT)),
+        'I' => Some(("KeyI", 73, SHIFT)),
+        'J' => Some(("KeyJ", 74, SHIFT)),
+        'K' => Some(("KeyK", 75, SHIFT)),
+        'L' => Some(("KeyL", 76, SHIFT)),
+        'M' => Some(("KeyM", 77, SHIFT)),
+        'N' => Some(("KeyN", 78, SHIFT)),
+        'O' => Some(("KeyO", 79, SHIFT)),
+        'P' => Some(("KeyP", 80, SHIFT)),
+        'Q' => Some(("KeyQ", 81, SHIFT)),
+        'R' => Some(("KeyR", 82, SHIFT)),
+        'S' => Some(("KeyS", 83, SHIFT)),
+        'T' => Some(("KeyT", 84, SHIFT)),
+        'U' => Some(("KeyU", 85, SHIFT)),
+        'V' => Some(("KeyV", 86, SHIFT)),
+        'W' => Some(("KeyW", 87, SHIFT)),
+        'X' => Some(("KeyX", 88, SHIFT)),
+        'Y' => Some(("KeyY", 89, SHIFT)),
+        'Z' => Some(("KeyZ", 90, SHIFT)),
+        '0' => Some(("Digit0", 48, 0)),
+        '1' => Some(("Digit1", 49, 0)),
+        '2' => Some(("Digit2", 50, 0)),
+        '3' => Some(("Digit3", 51, 0)),
+        '4' => Some(("Digit4", 52, 0)),
+        '5' => Some(("Digit5", 53, 0)),
+        '6' => Some(("Digit6", 54, 0)),
+        '7' => Some(("Digit7", 55, 0)),
+        '8' => Some(("Digit8", 56, 0)),
+        '9' => Some(("Digit9", 57, 0)),
+        ')' => Some(("Digit0", 48, SHIFT)),
+        '!' => Some(("Digit1", 49, SHIFT)),
+        '@' => Some(("Digit2", 50, SHIFT)),
+        '#' => Some(("Digit3", 51, SHIFT)),
+        '$' => Some(("Digit4", 52, SHIFT)),
+        '%' => Some(("Digit5", 53, SHIFT)),
+        '^' => Some(("Digit6", 54, SHIFT)),
+        '&' => Some(("Digit7", 55, SHIFT)),
+        '*' => Some(("Digit8", 56, SHIFT)),
+        '(' => Some(("Digit9", 57, SHIFT)),
+        ' ' => Some(("Space", 32, 0)),
+        '-' => Some(("Minus", 189, 0)),
+        '_' => Some(("Minus", 189, SHIFT)),
+        '=' => Some(("Equal", 187, 0)),
+        '+' => Some(("Equal", 187, SHIFT)),
+        '[' => Some(("BracketLeft", 219, 0)),
+        '{' => Some(("BracketLeft", 219, SHIFT)),
+        ']' => Some(("BracketRight", 221, 0)),
+        '}' => Some(("BracketRight", 221, SHIFT)),
+        '\\' => Some(("Backslash", 220, 0)),
+        '|' => Some(("Backslash", 220, SHIFT)),
+        ';' => Some(("Semicolon", 186, 0)),
+        ':' => Some(("Semicolon", 186, SHIFT)),
+        '\'' => Some(("Quote", 222, 0)),
+        '"' => Some(("Quote", 222, SHIFT)),
+        ',' => Some(("Comma", 188, 0)),
+        '<' => Some(("Comma", 188, SHIFT)),
+        '.' => Some(("Period", 190, 0)),
+        '>' => Some(("Period", 190, SHIFT)),
+        '/' => Some(("Slash", 191, 0)),
+        '?' => Some(("Slash", 191, SHIFT)),
+        '`' => Some(("Backquote", 192, 0)),
+        '~' => Some(("Backquote", 192, SHIFT)),
+        _ => None,
     }
 }
 
