@@ -239,12 +239,12 @@ fn execute(request: Request) -> Result<Response> {
     }
 }
 
-struct Snapshot {
-    path: PathBuf,
-    content: String,
-    revision: String,
-    metadata: Metadata,
-    file: File,
+pub(crate) struct Snapshot {
+    pub(crate) path: PathBuf,
+    pub(crate) content: String,
+    pub(crate) revision: String,
+    pub(crate) metadata: Metadata,
+    pub(crate) file: File,
 }
 
 fn revision(path: &Path, content: &str) -> String {
@@ -268,7 +268,7 @@ fn open_regular_file(path: &Path) -> Result<(PathBuf, File, Metadata)> {
     Ok((path, file, metadata))
 }
 
-fn snapshot(path: &Path) -> Result<Snapshot> {
+pub(crate) fn snapshot(path: &Path) -> Result<Snapshot> {
     text_snapshot(path)?
         .ok_or_else(|| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))
 }
@@ -601,14 +601,27 @@ fn edit_file(path: &Path, expected_revision: &str, changes: &[Change]) -> Result
     if updated == original.content {
         return Ok(response);
     }
+    replace_file_atomic(path, &original, updated.as_bytes())?;
+    Ok(response)
+}
+
+pub(crate) fn replace_file_atomic(
+    requested_path: &Path,
+    original: &Snapshot,
+    updated: &[u8],
+) -> Result<()> {
+    if original.metadata.nlink() != 1 {
+        return Err(Failure::new(
+            "hardlinked_file",
+            "Atomic replacement would break hard links. Edit refused.",
+        ));
+    }
     let parent = original
         .path
         .parent()
         .ok_or_else(|| Failure::new("invalid_path", "File has no parent"))?;
     let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(operational)?;
-    temporary
-        .write_all(updated.as_bytes())
-        .map_err(operational)?;
+    temporary.write_all(updated).map_err(operational)?;
     chown(
         temporary.path(),
         Some(original.metadata.uid()),
@@ -658,7 +671,7 @@ fn edit_file(path: &Path, expected_revision: &str, changes: &[Change]) -> Result
         .set_permissions(original.metadata.permissions())
         .map_err(operational)?;
     temporary.as_file().sync_all().map_err(operational)?;
-    let current = snapshot(path)?;
+    let current = snapshot(requested_path)?;
     if current.path != original.path
         || current.revision != original.revision
         || !same_file_state(&current.metadata, &original.metadata)
@@ -671,7 +684,40 @@ fn edit_file(path: &Path, expected_revision: &str, changes: &[Change]) -> Result
     temporary
         .persist(&original.path)
         .map_err(|error| operational(error.error))?;
-    Ok(response)
+    Ok(())
+}
+
+pub(crate) fn create_file_atomic(
+    path: &Path,
+    content: &[u8],
+    permissions: Option<fs::Permissions>,
+    create_parents: bool,
+) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| Failure::new("invalid_path", "Path must name a file"))?;
+    let raw_parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if create_parents {
+        fs::create_dir_all(raw_parent).map_err(operational)?;
+    }
+    let parent = fs::canonicalize(raw_parent).map_err(operational)?;
+    let target = parent.join(name);
+    let mut temporary = tempfile::NamedTempFile::new_in(&parent).map_err(operational)?;
+    temporary.write_all(content).map_err(operational)?;
+    if let Some(perms) = permissions {
+        temporary
+            .as_file()
+            .set_permissions(perms)
+            .map_err(operational)?;
+    }
+    temporary.as_file().sync_all().map_err(operational)?;
+    temporary
+        .persist_noclobber(&target)
+        .map_err(|error| operational(error.error))?;
+    Ok(target)
 }
 
 fn create_file(path: &Path, content: &str) -> Result<Response> {
@@ -681,25 +727,8 @@ fn create_file(path: &Path, content: &str) -> Result<Response> {
             "New file must be NUL-free UTF-8",
         ));
     }
-    let name = path
-        .file_name()
-        .ok_or_else(|| Failure::new("invalid_path", "Path must name a file"))?;
-    let parent = fs::canonicalize(
-        path.parent()
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or(Path::new(".")),
-    )
-    .map_err(operational)?;
-    let path = parent.join(name);
-    let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(operational)?;
-    temporary
-        .write_all(content.as_bytes())
-        .map_err(operational)?;
-    temporary.as_file().sync_all().map_err(operational)?;
-    temporary
-        .persist_noclobber(&path)
-        .map_err(|error| operational(error.error))?;
-    Ok(edit_response(&path, None, content))
+    let target = create_file_atomic(path, content.as_bytes(), None, false)?;
+    Ok(edit_response(&target, None, content))
 }
 
 fn edit_response(path: &Path, original: Option<&str>, updated: &str) -> Response {

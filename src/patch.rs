@@ -1,6 +1,10 @@
-use crate::{Failure, Result, operational, revision};
+use crate::{
+    Failure, Result, Snapshot, create_file_atomic, operational, replace_file_atomic, revision,
+    snapshot,
+};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Deserialize)]
@@ -391,16 +395,27 @@ pub(crate) fn apply_patch(request: PatchRequest) -> Result<Vec<PatchedFile>> {
         ));
     }
 
-    // Phase 1: pre-validate every operation before mutating disk.
+    // Phase 1: pre-validate, snapshot, and lock every operation before mutating disk.
     enum Planned {
         Add(PathBuf, String),
         Delete(PathBuf),
-        Update(PathBuf, Option<PathBuf>, String),
+        Update {
+            requested: PathBuf,
+            original: Box<Snapshot>,
+            move_to: Option<PathBuf>,
+            updated: String,
+        },
     }
     let mut plan = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
             FileOp::Add { path, content } => {
+                if content.contains('\0') {
+                    return Err(Failure::new(
+                        "invalid_content",
+                        format!("{}: new file must be NUL-free UTF-8", path.display()),
+                    ));
+                }
                 if path.exists() {
                     return Err(Failure::new(
                         "file_exists",
@@ -423,25 +438,55 @@ pub(crate) fn apply_patch(request: PatchRequest) -> Result<Vec<PatchedFile>> {
                 move_to,
                 hunks,
             } => {
-                let current = fs::read_to_string(&path).map_err(operational)?;
-                let updated = apply_hunks(&path, &current, &hunks)?;
-                plan.push(Planned::Update(path, move_to, updated));
+                let original = snapshot(&path)?;
+                original
+                    .file
+                    .try_lock()
+                    .map_err(|error| Failure::new("file_locked", error.to_string()))?;
+                if move_to.is_none() && original.metadata.nlink() != 1 {
+                    return Err(Failure::new(
+                        "hardlinked_file",
+                        format!(
+                            "{}: atomic replacement would break hard links. Patch refused.",
+                            path.display()
+                        ),
+                    ));
+                }
+                if let Some(ref dest) = move_to
+                    && dest != &path
+                    && dest.exists()
+                {
+                    return Err(Failure::new(
+                        "file_exists",
+                        format!("{}: move destination already exists", dest.display()),
+                    ));
+                }
+                let updated = apply_hunks(&path, &original.content, &hunks)?;
+                if updated.contains('\0') {
+                    return Err(Failure::new(
+                        "unsupported_encoding",
+                        format!("{}: patched content must not contain NUL", path.display()),
+                    ));
+                }
+                plan.push(Planned::Update {
+                    requested: path,
+                    original: Box::new(original),
+                    move_to,
+                    updated,
+                });
             }
         }
     }
 
-    // Phase 2: apply validated operations.
+    // Phase 2: apply validated operations atomically.
     let mut results = Vec::with_capacity(plan.len());
     for step in plan {
         match step {
             Planned::Add(path, content) => {
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(operational)?;
-                }
-                fs::write(&path, &content).map_err(operational)?;
+                let created = create_file_atomic(&path, content.as_bytes(), None, true)?;
                 results.push(PatchedFile {
-                    revision: Some(revision(&path, &content)),
-                    path,
+                    revision: Some(revision(&created, &content)),
+                    path: created,
                     action: "added".to_owned(),
                 });
             }
@@ -453,17 +498,30 @@ pub(crate) fn apply_patch(request: PatchRequest) -> Result<Vec<PatchedFile>> {
                     revision: None,
                 });
             }
-            Planned::Update(path, move_to, updated) => {
-                let dest = move_to.unwrap_or_else(|| path.clone());
-                if dest != path {
-                    if let Some(parent) = dest.parent() {
-                        fs::create_dir_all(parent).map_err(operational)?;
+            Planned::Update {
+                requested,
+                original,
+                move_to,
+                updated,
+            } => {
+                let dest = match move_to {
+                    Some(target) if target != requested => {
+                        let created = create_file_atomic(
+                            &target,
+                            updated.as_bytes(),
+                            Some(original.metadata.permissions()),
+                            true,
+                        )?;
+                        fs::remove_file(&original.path).map_err(operational)?;
+                        created
                     }
-                    fs::write(&dest, &updated).map_err(operational)?;
-                    fs::remove_file(&path).map_err(operational)?;
-                } else {
-                    fs::write(&dest, &updated).map_err(operational)?;
-                }
+                    _ => {
+                        if updated != original.content {
+                            replace_file_atomic(&requested, &original, updated.as_bytes())?;
+                        }
+                        original.path
+                    }
+                };
                 results.push(PatchedFile {
                     revision: Some(revision(&dest, &updated)),
                     path: dest,
@@ -473,4 +531,45 @@ pub(crate) fn apply_patch(request: PatchRequest) -> Result<Vec<PatchedFile>> {
         }
     }
     Ok(results)
+}
+
+#[cfg(test)]
+mod patch_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn apply_patch_preserves_permissions_and_refuses_hardlinks_atomically()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("run.sh");
+        fs::write(&script, "#!/bin/sh\necho old\n")?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o751))?;
+
+        let patched = apply_patch(PatchRequest {
+            root: dir.path().to_owned(),
+            patch: "*** Begin Patch\n*** Update File: run.sh\n@@\n #!/bin/sh\n-echo old\n+echo new\n*** End Patch\n"
+                .to_owned(),
+        })?;
+        assert_eq!(patched.len(), 1);
+        assert_eq!(fs::read_to_string(&script)?, "#!/bin/sh\necho new\n");
+        assert_eq!(fs::metadata(&script)?.permissions().mode() & 0o777, 0o751);
+
+        // Multi-file patch touching a hardlinked file must fail in Phase 1 before mutating other files.
+        let linked = dir.path().join("linked.txt");
+        let alias = dir.path().join("alias.txt");
+        fs::write(&linked, "a\n")?;
+        fs::hard_link(&linked, &alias)?;
+        let Err(err) = apply_patch(PatchRequest {
+            root: dir.path().to_owned(),
+            patch: "*** Begin Patch\n*** Add File: should_not_exist.txt\n+hi\n*** Update File: linked.txt\n@@\n-a\n+b\n*** End Patch\n"
+                .to_owned(),
+        }) else {
+            panic!("hardlinked patch should fail");
+        };
+        assert_eq!(err.error, "hardlinked_file");
+        assert!(!dir.path().join("should_not_exist.txt").exists());
+        assert_eq!(fs::read_to_string(&linked)?, "a\n");
+        Ok(())
+    }
 }
