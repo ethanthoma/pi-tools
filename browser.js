@@ -12,20 +12,45 @@ const chromium =
 	process.env.PI_BROWSER_CHROMIUM ??
 	(nix_chromium.startsWith("/") ? nix_chromium : "chromium");
 const worker = new Worker(binary, { args: [] });
+
+const snapshot_schema = Type.Object({
+	kind: Type.Literal("snapshot"),
+	url: Type.String(),
+	title: Type.String(),
+	format: Type.Optional(Type.String()),
+	main_only: Type.Optional(Type.Boolean()),
+	ref_count: Type.Integer(),
+	text: Type.String(),
+	truncated: Type.Boolean(),
+});
+
 const output_schema = Type.Union([
 	Type.Object({
 		kind: Type.Literal("navigated"),
 		url: Type.String(),
 		title: Type.String(),
 		dialogs: Type.Array(Type.Unknown()),
+		snapshot: Type.Optional(snapshot_schema),
+	}),
+	snapshot_schema,
+	Type.Object({
+		kind: Type.Literal("extracted"),
+		url: Type.String(),
+		data: Type.Unknown(),
 	}),
 	Type.Object({
-		kind: Type.Literal("snapshot"),
+		kind: Type.Literal("links"),
 		url: Type.String(),
-		title: Type.String(),
-		ref_count: Type.Integer(),
-		text: Type.String(),
-		truncated: Type.Boolean(),
+		links: Type.Array(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("tables"),
+		url: Type.String(),
+		tables: Type.Array(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("metadata"),
+		metadata: Type.Unknown(),
 	}),
 	Type.Object({
 		kind: Type.Union([
@@ -38,6 +63,7 @@ const output_schema = Type.Union([
 		title: Type.String(),
 		x: Type.Optional(Type.Number()),
 		y: Type.Optional(Type.Number()),
+		changes: Type.Optional(Type.Unknown()),
 	}),
 	Type.Object({
 		kind: Type.Literal("hovered"),
@@ -45,13 +71,33 @@ const output_schema = Type.Union([
 		y: Type.Number(),
 	}),
 	Type.Object({
-		kind: Type.Literal("typed"),
+		kind: Type.Union([Type.Literal("typed"), Type.Literal("filled")]),
 		length: Type.Integer(),
 		submitted: Type.Boolean(),
+		redacted: Type.Optional(Type.Boolean()),
+		changes: Type.Optional(Type.Unknown()),
 	}),
-	Type.Object({ kind: Type.Literal("key_pressed"), key: Type.String() }),
+	Type.Object({
+		kind: Type.Literal("selected"),
+		value: Type.String(),
+		label: Type.String(),
+		changes: Type.Optional(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("checked"),
+		checked: Type.Boolean(),
+		changed: Type.Boolean(),
+		changes: Type.Optional(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("key_pressed"),
+		key: Type.String(),
+		changes: Type.Optional(Type.Unknown()),
+	}),
 	Type.Object({
 		kind: Type.Literal("scrolled"),
+		x: Type.Optional(Type.Number()),
+		y: Type.Optional(Type.Number()),
 		delta_x: Type.Number(),
 		delta_y: Type.Number(),
 	}),
@@ -70,6 +116,13 @@ const output_schema = Type.Union([
 	Type.Object({
 		kind: Type.Union([Type.Literal("console"), Type.Literal("network")]),
 		entries: Type.Array(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("network_body"),
+		request_id: Type.String(),
+		base64_encoded: Type.Boolean(),
+		body: Type.String(),
+		truncated: Type.Boolean(),
 	}),
 	Type.Object({
 		kind: Type.Literal("dialog_handled"),
@@ -93,6 +146,12 @@ const output_schema = Type.Union([
 		height: Type.Integer(),
 		mobile: Type.Boolean(),
 	}),
+	Type.Object({
+		kind: Type.Literal("actions"),
+		completed: Type.Integer(),
+		steps: Type.Array(Type.Unknown()),
+		result: Type.Unknown(),
+	}),
 	Type.Object({ kind: Type.Literal("closed") }),
 	Type.Object({
 		kind: Type.Literal("error"),
@@ -101,6 +160,64 @@ const output_schema = Type.Union([
 	}),
 ]);
 
+/**
+ * @param {any} value
+ */
+function format_browser_output(value) {
+	if (value.kind === "screenshot") {
+		return {
+			content: [
+				{
+					type: /** @type {"image"} */ ("image"),
+					data: value.data,
+					mimeType: value.mimeType,
+				},
+			],
+			details: { kind: "screenshot", mimeType: value.mimeType },
+			structuredContent: value,
+			isError: false,
+		};
+	}
+	if (value.kind === "actions" && value.result?.kind === "screenshot") {
+		return {
+			content: [
+				{
+					type: /** @type {"text"} */ ("text"),
+					text: `Completed ${value.completed} actions.`,
+				},
+				{
+					type: /** @type {"image"} */ ("image"),
+					data: value.result.data,
+					mimeType: value.result.mimeType,
+				},
+			],
+			details: {
+				kind: "actions",
+				completed: value.completed,
+				steps: value.steps,
+			},
+			structuredContent: value,
+			isError: false,
+		};
+	}
+	let text;
+	if (value.kind === "snapshot") {
+		text = `${value.text}${value.truncated ? "\n\n[truncated]" : ""}`;
+	} else if (value.kind === "navigated" && value.snapshot) {
+		text = `${value.snapshot.text}${value.snapshot.truncated ? "\n\n[truncated]" : ""}`;
+	} else if (value.kind === "actions" && value.result?.kind === "snapshot") {
+		text = `Completed ${value.completed} actions.\n\n${value.result.text}${value.result.truncated ? "\n\n[truncated]" : ""}`;
+	} else {
+		text = JSON.stringify(value, null, 2);
+	}
+	return {
+		content: [{ type: /** @type {"text"} */ ("text"), text }],
+		details: value,
+		structuredContent: value,
+		isError: false,
+	};
+}
+
 /** @param {import("@earendil-works/pi-coding-agent").ExtensionAPI} pi */
 export default function register_browser(pi) {
 	pi.registerTool({
@@ -108,21 +225,30 @@ export default function register_browser(pi) {
 		outputSchema: output_schema,
 		label: "Browser",
 		description:
-			"Control headless Chromium over Chrome DevTools Protocol (CDP) with accessibility-tree refs (e1, e2...), trusted input events, console/network capture, smart waits, tabs, iframes, JS dialogs, and screenshots. Call navigate first, snapshot to inspect interactive refs, and close when done.",
+			"Control headless Chromium over Chrome DevTools Protocol (CDP) with isolated-world Markdown/main_only snapshots, accessibility refs (e1, e2...), declarative JSON extract, links/tables/metadata, settled SPA waits, click hit-testing, action DOM/network deltas, form controls (fill/select/check), secret_env redaction, compound actions, network response bodies, tabs, iframes, and screenshots.",
 		promptSnippet:
-			"Browse the web and inspect JS-rendered pages over Chrome DevTools Protocol",
+			"Browse, scrape structured data, and interact with JS-rendered pages over CDP",
 		promptGuidelines: [
-			"Use browser navigate + snapshot to read web pages and get accessibility refs (e1, e2...) for click, hover, and type.",
-			"Use console/network to debug JS errors and failed requests, wait for SPA updates, and call close when finished.",
+			"Pass snapshot: true (and main_only: true for articles/docs) on navigate to load and read a page in a single call, or use actions to batch multi-step flows (fill, select, click, wait, snapshot/extract).",
+			"Use extract with a CSS selector JSON spec, or links/tables/metadata, instead of dumping raw HTML or multi-turn eval loops.",
+			"Interactive actions (click, fill, type, select, check, press_key) automatically return compact DOM and network changes when the page mutates, so skip redundant snapshot calls when changes already confirm the result.",
+			"Use secret_env (naming an environment variable) on fill/type instead of putting passwords or tokens in text. Use network + network_body to inspect failing API responses, and call close when finished.",
 		],
 		parameters: Type.Object({
 			operation: Type.Union(
 				[
 					Type.Literal("navigate"),
 					Type.Literal("snapshot"),
+					Type.Literal("extract"),
+					Type.Literal("links"),
+					Type.Literal("tables"),
+					Type.Literal("metadata"),
 					Type.Literal("click"),
 					Type.Literal("hover"),
 					Type.Literal("type"),
+					Type.Literal("fill"),
+					Type.Literal("select"),
+					Type.Literal("check"),
 					Type.Literal("press_key"),
 					Type.Literal("scroll"),
 					Type.Literal("wait"),
@@ -130,6 +256,7 @@ export default function register_browser(pi) {
 					Type.Literal("screenshot"),
 					Type.Literal("console"),
 					Type.Literal("network"),
+					Type.Literal("network_body"),
 					Type.Literal("dialog"),
 					Type.Literal("tabs"),
 					Type.Literal("new_tab"),
@@ -140,15 +267,30 @@ export default function register_browser(pi) {
 					Type.Literal("reload"),
 					Type.Literal("viewport"),
 					Type.Literal("frames"),
+					Type.Literal("actions"),
 					Type.Literal("close"),
 				],
 				{
 					description:
-						"Send only fields for this operation. navigate: url, wait_ms, cdp_url, profile_dir, block_ads, auto_dismiss_dialogs, humanize, enable_console. snapshot: max_chars. click/hover/type: ref or selector. type also takes text, submit. press_key: key. scroll: delta_x, delta_y. wait: selector, text, ms. eval: expression. screenshot: full_page. console/network: clear. dialog: accept, prompt_text. new_tab: url. switch_tab/close_tab: target_id. reload: ignore_cache. viewport: width, height, mobile. tabs/back/forward/frames/close: no fields.",
+						"Send only fields for this operation. navigate: url, wait_ms, wait_until (settled|load|domcontentloaded|none), snapshot, format (markdown|text), main_only, max_chars, cdp_url, profile_dir, block_ads, auto_dismiss_dialogs, humanize, enable_console, allow_file, block_private_networks, allowed_origins. snapshot: format, main_only, include_images, max_chars. extract: spec (selector JSON). links/tables: limit. click: ref/selector, force, observe. hover: ref/selector. type/fill: ref/selector, text or secret_env, submit, observe. select: ref/selector, value or label, observe. check: ref/selector, checked, force, observe. press_key: key, observe. scroll: ref/selector (optional container), delta_x, delta_y. wait: selector, text, ms, timeout_ms. eval: expression. screenshot: full_page. console/network: clear. network_body: request_id, max_bytes. dialog: accept, prompt_text. new_tab: url. switch_tab/close_tab: target_id. reload: ignore_cache. viewport: width, height, mobile. actions: steps (array of browser request objects). metadata/tabs/back/forward/frames/close: no fields.",
 				},
 			),
 			url: Type.Optional(Type.String({ maxLength: 4096 })),
 			wait_ms: Type.Optional(Type.Integer({ minimum: 0, maximum: 30000 })),
+			wait_until: Type.Optional(
+				Type.Union([
+					Type.Literal("settled"),
+					Type.Literal("load"),
+					Type.Literal("domcontentloaded"),
+					Type.Literal("none"),
+				]),
+			),
+			snapshot: Type.Optional(Type.Boolean()),
+			format: Type.Optional(
+				Type.Union([Type.Literal("markdown"), Type.Literal("text")]),
+			),
+			main_only: Type.Optional(Type.Boolean()),
+			include_images: Type.Optional(Type.Boolean()),
 			cdp_url: Type.Optional(
 				Type.String({
 					description:
@@ -165,7 +307,20 @@ export default function register_browser(pi) {
 			auto_dismiss_dialogs: Type.Optional(Type.Boolean()),
 			humanize: Type.Optional(Type.Boolean()),
 			enable_console: Type.Optional(Type.Boolean()),
+			allow_file: Type.Optional(Type.Boolean()),
+			block_private_networks: Type.Optional(Type.Boolean()),
+			allowed_origins: Type.Optional(
+				Type.Array(Type.String({ maxLength: 512 }), { maxItems: 64 }),
+			),
 			max_chars: Type.Optional(Type.Integer({ minimum: 256, maximum: 32000 })),
+			max_bytes: Type.Optional(Type.Integer({ minimum: 256, maximum: 65536 })),
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
+			spec: Type.Optional(
+				Type.Unknown({
+					description:
+						"Declarative CSS selector JSON spec for extract (e.g. { title: 'h1', items: { selector: '.item', all: true, fields: { name: 'h2', href: { selector: 'a', attr: 'href', absolute: true } } } })",
+				}),
+			),
 			ref: Type.Optional(
 				Type.String({
 					description: "Accessibility-tree ref from snapshot (e.g. e1)",
@@ -173,6 +328,18 @@ export default function register_browser(pi) {
 			),
 			selector: Type.Optional(Type.String({ maxLength: 1024 })),
 			text: Type.Optional(Type.String({ maxLength: 8192 })),
+			secret_env: Type.Optional(
+				Type.String({
+					maxLength: 256,
+					description:
+						"Environment variable name containing a secret to type without exposing it in context",
+				}),
+			),
+			value: Type.Optional(Type.String({ maxLength: 1024 })),
+			label: Type.Optional(Type.String({ maxLength: 1024 })),
+			checked: Type.Optional(Type.Boolean()),
+			force: Type.Optional(Type.Boolean()),
+			observe: Type.Optional(Type.Boolean()),
 			submit: Type.Optional(Type.Boolean()),
 			key: Type.Optional(Type.String({ maxLength: 64 })),
 			ignore_cache: Type.Optional(Type.Boolean()),
@@ -193,15 +360,40 @@ export default function register_browser(pi) {
 			expression: Type.Optional(Type.String({ maxLength: 16384 })),
 			full_page: Type.Optional(Type.Boolean()),
 			clear: Type.Optional(Type.Boolean()),
+			request_id: Type.Optional(Type.String({ maxLength: 256 })),
 			accept: Type.Optional(Type.Boolean()),
 			prompt_text: Type.Optional(Type.String({ maxLength: 4096 })),
 			target_id: Type.Optional(Type.String({ maxLength: 256 })),
+			steps: Type.Optional(
+				Type.Array(Type.Record(Type.String(), Type.Unknown()), {
+					minItems: 1,
+					maxItems: 100,
+				}),
+			),
 		}),
 		async execute(_id, params, signal) {
 			const { timeout_ms, ...request } = params;
 			const waiting = request.operation === "wait";
-			const payload =
-				request.operation === "navigate" ? { ...request, chromium } : request;
+			/** @type {Record<string, unknown>} */
+			let payload = request;
+			if (request.operation === "navigate") {
+				payload = { ...request, chromium };
+			} else if (
+				request.operation === "actions" &&
+				Array.isArray(request.steps)
+			) {
+				payload = {
+					...request,
+					steps: request.steps.map((step) =>
+						step &&
+						typeof step === "object" &&
+						step.operation === "navigate" &&
+						step.chromium === undefined
+							? { ...step, chromium }
+							: step,
+					),
+				};
+			}
 			const reply = await worker.call(waiting ? params : payload, {
 				signal,
 				timeout_ms: waiting ? 45_000 : (timeout_ms ?? 45_000),
@@ -224,31 +416,7 @@ export default function register_browser(pi) {
 					isError: true,
 				};
 			}
-			const value = reply.value;
-			if (value.kind === "screenshot") {
-				return {
-					content: [
-						{
-							type: /** @type {"image"} */ ("image"),
-							data: value.data,
-							mimeType: value.mimeType,
-						},
-					],
-					details: { kind: "screenshot", mimeType: value.mimeType },
-					structuredContent: value,
-					isError: false,
-				};
-			}
-			const text =
-				value.kind === "snapshot"
-					? `${value.text}${value.truncated ? "\n\n[truncated]" : ""}`
-					: JSON.stringify(value, null, 2);
-			return {
-				content: [{ type: /** @type {"text"} */ ("text"), text }],
-				details: value,
-				structuredContent: value,
-				isError: false,
-			};
+			return format_browser_output(reply.value);
 		},
 	});
 

@@ -15,10 +15,13 @@ coding agent, backed by persistent NDJSON workers:
 - **`monitor` (`monitor.js`):** Durable, event-driven command supervision with
   literal/regex readiness and failure conditions, coalesced follow-up wakeups,
   and reload/crash recovery.
-- **`browser` (`browser.js`):** Lightweight headless Chromium over Chrome
-  DevTools Protocol (CDP) with accessibility-tree refs (`e1`, `e2`...), trusted
-  input events, 1/f pink-noise + minimum-jerk kinematics, console/network
-  capture, smart waits, tabs, iframes, adblock, and auto-dismissing dialogs.
+- **`browser` (`browser.js`):** Headless Chromium over Chrome DevTools Protocol
+  (CDP) with isolated-world Markdown/`main_only` snapshots, accessibility refs
+  (`e1`, `e2`...), declarative JSON `extract`, `links`/`tables`/`metadata`,
+  settled SPA waits, click hit-testing, action DOM/network deltas, form controls
+  (`fill`/`select`/`check`), `secret_env` redaction, compound `actions`,
+  `network_body`, 1/f pink-noise + minimum-jerk kinematics, tabs, iframes,
+  adblock, auto-dismissing dialogs, and idle reaping.
 
 ## Install
 
@@ -98,16 +101,29 @@ results are protected. If nothing qualifies, the command does not start.
 ### Browser (CDP)
 
 ```javascript
-await tools.browser({ operation: "navigate", url: "https://example.com" });
-const page = await tools.browser({ operation: "snapshot" });
-await tools.browser({ operation: "click", ref: "e1" });
+const page = await tools.browser({
+  operation: "navigate",
+  url: "https://example.com",
+  snapshot: true,
+  main_only: true,
+});
+await tools.browser({
+  operation: "actions",
+  steps: [
+    { operation: "fill", ref: "e1", text: "query" },
+    { operation: "click", ref: "e2" },
+    { operation: "extract", spec: { title: "h1", links: { selector: "a", all: true, attr: "href", absolute: true } } },
+  ],
+});
 await tools.browser({ operation: "close" });
 ```
 
-Launches headless Chromium on demand (or attaches to an existing Chrome via
-`cdp_url`), blocks common ad/tracker domains by default (`block_ads: true`),
-auto-dismisses JS dialogs (`auto_dismiss_dialogs: true`), and supports optional
-persistent profiles (`profile_dir`).
+Launches headless Chromium on demand with a scrubbed environment (or attaches to
+an existing Chrome via `cdp_url`), blocks `file://` URLs by default, supports
+`secret_env` credential injection with output redaction, blocks common
+ad/tracker domains (`block_ads: true`), auto-dismisses JS dialogs
+(`auto_dismiss_dialogs: true`), reaps idle browser processes automatically, and
+supports optional persistent profiles (`profile_dir`).
 
 ## License
 
