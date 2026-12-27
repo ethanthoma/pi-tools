@@ -128,6 +128,25 @@ const output_schema = Type.Union([
 		kind: Type.Literal("screenshot"),
 		mimeType: Type.String(),
 		data: Type.String(),
+		annotated: Type.Optional(Type.Integer()),
+		annotations: Type.Optional(Type.Array(Type.Unknown())),
+	}),
+	Type.Object({
+		kind: Type.Literal("pdf"),
+		path: Type.String(),
+		bytes: Type.Integer(),
+	}),
+	Type.Object({
+		kind: Type.Literal("downloads"),
+		downloads: Type.Array(Type.Unknown()),
+	}),
+	Type.Object({
+		kind: Type.Literal("routes"),
+		action: Type.String(),
+		count: Type.Optional(Type.Integer()),
+		url_pattern: Type.Optional(Type.String()),
+		mode: Type.Optional(Type.String()),
+		routes: Type.Optional(Type.Array(Type.Unknown())),
 	}),
 	Type.Object({
 		kind: Type.Union([Type.Literal("console"), Type.Literal("network")]),
@@ -194,15 +213,28 @@ const output_schema = Type.Union([
  */
 function format_browser_output(value) {
 	if (value.kind === "screenshot") {
+		/** @type {any[]} */
+		const content = [];
+		if (typeof value.annotated === "number") {
+			content.push({
+				type: /** @type {"text"} */ ("text"),
+				text: `Annotated ${value.annotated} interactive refs on screenshot.`,
+			});
+		}
+		content.push({
+			type: /** @type {"image"} */ ("image"),
+			data: value.data,
+			mimeType: value.mimeType,
+		});
 		return {
-			content: [
-				{
-					type: /** @type {"image"} */ ("image"),
-					data: value.data,
-					mimeType: value.mimeType,
-				},
-			],
-			details: { kind: "screenshot", mimeType: value.mimeType },
+			content,
+			details: {
+				kind: "screenshot",
+				mimeType: value.mimeType,
+				...(typeof value.annotated === "number"
+					? { annotated: value.annotated }
+					: {}),
+			},
 			structuredContent: value,
 			isError: false,
 		};
@@ -254,14 +286,14 @@ export default function register_browser(pi) {
 		outputSchema: output_schema,
 		label: "Browser",
 		description:
-			"Control headless Chromium over Chrome DevTools Protocol (CDP) with isolated-world Markdown/main_only snapshots, accessibility refs (e1, e2...) across main page and cross-origin iframes, declarative JSON extract, links/tables/metadata, settled SPA waits, click hit-testing, action DOM/network deltas, form controls (fill/select/check/upload), cookies, secret_env redaction, compound actions, network response bodies, tabs, iframes, and screenshots.",
+			"Control headless Chromium over Chrome DevTools Protocol (CDP) with isolated-world Markdown/main_only snapshots, accessibility refs (e1, e2...) across main page and cross-origin iframes, element and Set-of-Mark annotated screenshots, PDF export, downloads, Fetch request routing (block/mock/headers), declarative JSON extract, links/tables/metadata, settled SPA waits, click hit-testing, action DOM/network deltas, form controls (fill/select/check/upload), cookies, secret_env redaction, compound actions, network response bodies, tabs, and iframes.",
 		promptSnippet:
 			"Browse, scrape structured data, and interact with JS-rendered pages over CDP",
 		promptGuidelines: [
 			"Pass snapshot: true (and main_only: true for articles/docs) on navigate to load and read a page in a single call, or use actions to batch multi-step flows (fill, select, click, wait, snapshot/extract).",
-			"Use extract with a CSS selector JSON spec, or links/tables/metadata, instead of dumping raw HTML or multi-turn eval loops.",
-			"Interactive actions (click, fill, type, select, check, press_key) automatically return compact DOM and network changes when the page mutates, so skip redundant snapshot calls when changes already confirm the result.",
-			"Use secret_env (naming an environment variable) on fill/type instead of putting passwords or tokens in text. Use network + network_body to inspect failing API responses, and call close when finished.",
+			"Use extract with a CSS selector JSON spec, or links/tables/metadata, instead of dumping raw HTML or multi-turn eval loops. Use screenshot with annotate: true (or ref/selector clip) for visual or icon-only UIs.",
+			"Interactive actions (click, fill, type, select, check, upload, press_key) automatically return compact DOM and network changes when the page mutates, so skip redundant snapshot calls when changes already confirm the result.",
+			"Use secret_env (naming an environment variable) on fill/type instead of putting passwords or tokens in text. Use route for request blocking/mocking/headers, downloads to collect saved files, pdf to export pages, network + network_body to inspect failing API responses, and call close when finished.",
 		],
 		parameters: Type.Object({
 			operation: Type.Union(
@@ -283,6 +315,9 @@ export default function register_browser(pi) {
 					Type.Literal("wait"),
 					Type.Literal("eval"),
 					Type.Literal("screenshot"),
+					Type.Literal("pdf"),
+					Type.Literal("downloads"),
+					Type.Literal("route"),
 					Type.Literal("console"),
 					Type.Literal("network"),
 					Type.Literal("network_body"),
@@ -303,7 +338,7 @@ export default function register_browser(pi) {
 				],
 				{
 					description:
-						"Send only fields for this operation. navigate: url, wait_ms, wait_until (settled|load|domcontentloaded|none), snapshot, format (markdown|text), main_only, max_chars, cdp_url, profile_dir, block_ads, auto_dismiss_dialogs, humanize, enable_console, allow_file, block_private_networks, allowed_origins. snapshot: format, main_only, include_images, max_chars. extract: spec (selector JSON). links/tables: limit. click: ref/selector, force, observe. hover: ref/selector. type/fill: ref/selector, text or secret_env, submit, observe. select: ref/selector, value or label, observe. check: ref/selector, checked, force, observe. upload: ref/selector, files, observe. press_key: key, observe. scroll: ref/selector (optional container), delta_x, delta_y. wait: selector, text, ms, timeout_ms. eval: expression. screenshot: full_page. console/network: clear. network_body: request_id, max_bytes. cookies: action (get|set|delete|clear), urls, cookies, name, url, domain, path. dialog: accept, prompt_text. new_tab: url. switch_tab/close_tab: target_id. reload: ignore_cache. viewport: width, height, mobile. actions: steps (array of browser request objects). metadata/tabs/back/forward/frames/close: no fields.",
+						"Send only fields for this operation. navigate: url, wait_ms, wait_until (settled|load|domcontentloaded|none), snapshot, format (markdown|text), main_only, max_chars, cdp_url, profile_dir, block_ads, auto_dismiss_dialogs, humanize, enable_console, allow_file, block_private_networks, allowed_origins. snapshot: format, main_only, include_images, max_chars. extract: spec (selector JSON). links/tables: limit. click: ref/selector, force, observe. hover: ref/selector. type/fill: ref/selector, text or secret_env, submit, observe. select: ref/selector, value or label, observe. check: ref/selector, checked, force, observe. upload: ref/selector, files, observe. press_key: key, observe. scroll: ref/selector (optional container), delta_x, delta_y. wait: selector, text, ms, timeout_ms. eval: expression. screenshot: full_page, ref/selector (clip), annotate (Set-of-Mark overlays). pdf: path, landscape, print_background, scale, page_ranges. downloads: wait_ms, clear. route: action (add|list|clear), url_pattern, mode (block|mock|headers), status, body, content_type, headers. console/network: clear. network_body: request_id, max_bytes. cookies: action (get|set|delete|clear), urls, cookies, name, url, domain, path. dialog: accept, prompt_text. new_tab: url. switch_tab/close_tab: target_id. reload: ignore_cache. viewport: width, height, mobile. actions: steps (array of browser request objects). metadata/tabs/back/forward/frames/close: no fields.",
 				},
 			),
 			url: Type.Optional(Type.String({ maxLength: 4096 })),
@@ -390,6 +425,25 @@ export default function register_browser(pi) {
 			),
 			expression: Type.Optional(Type.String({ maxLength: 16384 })),
 			full_page: Type.Optional(Type.Boolean()),
+			annotate: Type.Optional(Type.Boolean()),
+			landscape: Type.Optional(Type.Boolean()),
+			print_background: Type.Optional(Type.Boolean()),
+			scale: Type.Optional(Type.Number({ minimum: 0.1, maximum: 2.0 })),
+			page_ranges: Type.Optional(Type.String({ maxLength: 128 })),
+			url_pattern: Type.Optional(Type.String({ maxLength: 1024 })),
+			mode: Type.Optional(
+				Type.Union([
+					Type.Literal("block"),
+					Type.Literal("mock"),
+					Type.Literal("headers"),
+				]),
+			),
+			status: Type.Optional(Type.Integer({ minimum: 100, maximum: 599 })),
+			body: Type.Optional(Type.String({ maxLength: 262144 })),
+			content_type: Type.Optional(Type.String({ maxLength: 256 })),
+			headers: Type.Optional(
+				Type.Record(Type.String(), Type.String({ maxLength: 4096 })),
+			),
 			clear: Type.Optional(Type.Boolean()),
 			request_id: Type.Optional(Type.String({ maxLength: 256 })),
 			action: Type.Optional(
@@ -398,6 +452,8 @@ export default function register_browser(pi) {
 					Type.Literal("set"),
 					Type.Literal("delete"),
 					Type.Literal("clear"),
+					Type.Literal("add"),
+					Type.Literal("list"),
 				]),
 			),
 			urls: Type.Optional(
@@ -457,6 +513,12 @@ export default function register_browser(pi) {
 								? resolve_upload_path(context.cwd, item)
 								: item,
 						),
+					};
+				}
+				if (step.operation === "pdf" && typeof step.path === "string") {
+					return {
+						...step,
+						path: resolve_upload_path(context.cwd, step.path),
 					};
 				}
 				return step;

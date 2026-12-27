@@ -1,7 +1,8 @@
 mod browser_scripts;
 
 use browser_scripts::{
-    ISOLATED_LIB_JS, SecretRedactor, apply_scrubbed_env, validate_navigation_url,
+    ISOLATED_LIB_JS, SecretRedactor, apply_scrubbed_env, base64_decode, base64_encode,
+    validate_navigation_url, wildcard_match,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,6 +26,8 @@ const ACTIONS_STEPS_MAX: usize = 100;
 const CHILD_SESSIONS_MAX: usize = 16;
 const COOKIES_SET_MAX: usize = 64;
 const UPLOAD_FILES_MAX: usize = 32;
+const ROUTES_MAX: usize = 32;
+const DOWNLOADS_MAX: usize = 64;
 const IDLE_REAP_SECONDS: u64 = 600;
 const SETTLED_QUIET_MS: u64 = 200;
 const REQUEST_META_MAX: usize = 512;
@@ -114,6 +117,34 @@ struct CookieInput {
     http_only: Option<bool>,
     same_site: Option<String>,
     expires: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RouteAction {
+    #[default]
+    List,
+    Add,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum RouteMode {
+    #[default]
+    Block,
+    Mock,
+    Headers,
+}
+
+impl RouteMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Block => "block",
+            Self::Mock => "mock",
+            Self::Headers => "headers",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -256,6 +287,41 @@ enum Request {
     Screenshot {
         #[serde(default)]
         full_page: bool,
+        #[serde(rename = "ref")]
+        ref_id: Option<String>,
+        selector: Option<String>,
+        #[serde(default)]
+        annotate: bool,
+    },
+    Pdf {
+        path: String,
+        #[serde(default)]
+        landscape: bool,
+        #[serde(default = "default_true")]
+        print_background: bool,
+        #[serde(default = "default_one")]
+        scale: f64,
+        page_ranges: Option<String>,
+    },
+    Downloads {
+        #[serde(default)]
+        wait_ms: u64,
+        #[serde(default)]
+        clear: bool,
+    },
+    Route {
+        #[serde(default)]
+        action: RouteAction,
+        url_pattern: Option<String>,
+        #[serde(default)]
+        mode: RouteMode,
+        #[serde(default = "default_http_ok")]
+        status: u16,
+        #[serde(default)]
+        body: String,
+        content_type: Option<String>,
+        #[serde(default)]
+        headers: HashMap<String, String>,
     },
     Console {
         #[serde(default)]
@@ -348,6 +414,12 @@ fn default_scroll_y() -> f64 {
 }
 fn default_true() -> bool {
     true
+}
+fn default_one() -> f64 {
+    1.0
+}
+fn default_http_ok() -> u16 {
+    200
 }
 fn default_blank() -> String {
     "about:blank".to_owned()
@@ -656,7 +728,50 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io
             timeout_ms.min(30_000),
         ),
         Request::Eval { expression } => require_session(session)?.eval(&expression),
-        Request::Screenshot { full_page } => require_session(session)?.screenshot(full_page),
+        Request::Screenshot {
+            full_page,
+            ref_id,
+            selector,
+            annotate,
+        } => require_session(session)?.screenshot(
+            full_page,
+            ref_id.as_deref(),
+            selector.as_deref(),
+            annotate,
+        ),
+        Request::Pdf {
+            path,
+            landscape,
+            print_background,
+            scale,
+            page_ranges,
+        } => require_session(session)?.print_pdf(
+            &path,
+            landscape,
+            print_background,
+            scale,
+            page_ranges.as_deref(),
+        ),
+        Request::Downloads { wait_ms, clear } => {
+            require_session(session)?.downloads(wait_ms.min(30_000), clear)
+        }
+        Request::Route {
+            action,
+            url_pattern,
+            mode,
+            status,
+            body,
+            content_type,
+            headers,
+        } => require_session(session)?.route(
+            action,
+            url_pattern.as_deref(),
+            mode,
+            status,
+            &body,
+            content_type.as_deref(),
+            &headers,
+        ),
         Request::Console { clear } => require_session(session)?.console(clear),
         Request::Network { clear } => require_session(session)?.network(clear),
         Request::NetworkBody {
@@ -818,6 +933,27 @@ struct FrameSession {
     isolated_context_id: Option<i64>,
 }
 
+#[derive(Clone)]
+struct RouteRule {
+    url_pattern: String,
+    mode: RouteMode,
+    status: u16,
+    body: String,
+    content_type: Option<String>,
+    headers: HashMap<String, String>,
+}
+
+#[derive(Clone)]
+struct DownloadEntry {
+    guid: String,
+    url: String,
+    suggested_filename: String,
+    state: String,
+    received_bytes: u64,
+    total_bytes: u64,
+    path: PathBuf,
+}
+
 struct CdpSession {
     port: u16,
     target_id: String,
@@ -825,6 +961,10 @@ struct CdpSession {
     next_id: u64,
     refs: HashMap<String, RefTarget>,
     child_sessions: HashMap<String, FrameSession>,
+    routes: Vec<RouteRule>,
+    downloads: HashMap<String, DownloadEntry>,
+    download_order: VecDeque<String>,
+    download_dir: TempDir,
     console_logs: VecDeque<Value>,
     network_logs: VecDeque<Value>,
     network_seq: u64,
@@ -935,6 +1075,7 @@ impl CdpSession {
             .to_owned();
         let target_path = extract_ws_path(first)?;
         let ws = WsClient::connect(port, &target_path)?;
+        let download_dir = TempDir::new()?;
         let mut session = Self {
             port,
             target_id,
@@ -942,6 +1083,10 @@ impl CdpSession {
             next_id: 1,
             refs: HashMap::new(),
             child_sessions: HashMap::new(),
+            routes: Vec::new(),
+            downloads: HashMap::new(),
+            download_order: VecDeque::new(),
+            download_dir,
             console_logs: VecDeque::new(),
             network_logs: VecDeque::new(),
             network_seq: 0,
@@ -996,6 +1141,17 @@ impl CdpSession {
                 "flatten": true,
             }),
         );
+        let _ = self.call(
+            "Browser.setDownloadBehavior",
+            json!({
+                "behavior": "allowAndName",
+                "downloadPath": self.download_dir.path().to_string_lossy(),
+                "eventsEnabled": true,
+            }),
+        );
+        if !self.routes.is_empty() {
+            let _ = self.sync_fetch_routes();
+        }
         // Strip HeadlessChrome from User-Agent and set a realistic desktop viewport.
         if let Ok(version) = self.call("Browser.getVersion", json!({}))
             && let Some(ua) = version.get("userAgent").and_then(Value::as_str)
@@ -1532,6 +1688,146 @@ impl CdpSession {
                     }),
                 );
             }
+            "Browser.downloadWillBegin" => {
+                if let Some(guid) = params.get("guid").and_then(Value::as_str) {
+                    let url = params
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let suggested = params
+                        .get("suggestedFilename")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let path = self.download_dir.path().join(guid);
+                    if !self.downloads.contains_key(guid) {
+                        if self.download_order.len() >= DOWNLOADS_MAX
+                            && let Some(oldest) = self.download_order.pop_front()
+                        {
+                            self.downloads.remove(&oldest);
+                        }
+                        self.download_order.push_back(guid.to_owned());
+                    }
+                    self.downloads.insert(
+                        guid.to_owned(),
+                        DownloadEntry {
+                            guid: guid.to_owned(),
+                            url,
+                            suggested_filename: suggested,
+                            state: "inProgress".to_owned(),
+                            received_bytes: 0,
+                            total_bytes: 0,
+                            path,
+                        },
+                    );
+                }
+            }
+            "Browser.downloadProgress" => {
+                if let Some(guid) = params.get("guid").and_then(Value::as_str)
+                    && let Some(entry) = self.downloads.get_mut(guid)
+                {
+                    if let Some(state) = params.get("state").and_then(Value::as_str) {
+                        entry.state = state.to_owned();
+                    }
+                    if let Some(recv) = params.get("receivedBytes").and_then(Value::as_f64) {
+                        entry.received_bytes = recv.max(0.0) as u64;
+                    }
+                    if let Some(total) = params.get("totalBytes").and_then(Value::as_f64) {
+                        entry.total_bytes = total.max(0.0) as u64;
+                    }
+                }
+            }
+            "Fetch.requestPaused" => {
+                if let Some(request_id) = params.get("requestId").and_then(Value::as_str) {
+                    let req_url = params
+                        .pointer("/request/url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let matched = self
+                        .routes
+                        .iter()
+                        .find(|rule| wildcard_match(&rule.url_pattern, req_url))
+                        .cloned();
+                    match matched {
+                        Some(rule) => match rule.mode {
+                            RouteMode::Block => {
+                                self.send_cdp_fire_and_forget(
+                                    session_id,
+                                    "Fetch.failRequest",
+                                    json!({
+                                        "requestId": request_id,
+                                        "errorReason": "BlockedByClient",
+                                    }),
+                                );
+                            }
+                            RouteMode::Mock => {
+                                let mut headers = Vec::new();
+                                let mut has_ct = false;
+                                for (k, v) in &rule.headers {
+                                    if k.eq_ignore_ascii_case("content-type") {
+                                        has_ct = true;
+                                    }
+                                    headers.push(json!({ "name": k, "value": v }));
+                                }
+                                if !has_ct {
+                                    let ct = rule
+                                        .content_type
+                                        .as_deref()
+                                        .unwrap_or("text/plain; charset=utf-8");
+                                    headers.push(json!({ "name": "Content-Type", "value": ct }));
+                                }
+                                self.send_cdp_fire_and_forget(
+                                    session_id,
+                                    "Fetch.fulfillRequest",
+                                    json!({
+                                        "requestId": request_id,
+                                        "responseCode": rule.status,
+                                        "responseHeaders": headers,
+                                        "body": base64_encode(rule.body.as_bytes()),
+                                    }),
+                                );
+                            }
+                            RouteMode::Headers => {
+                                let mut merged: Vec<(String, String)> = params
+                                    .pointer("/request/headers")
+                                    .and_then(Value::as_object)
+                                    .map(|obj| {
+                                        obj.iter()
+                                            .filter_map(|(k, v)| {
+                                                v.as_str().map(|s| (k.clone(), s.to_owned()))
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                for (k, v) in &rule.headers {
+                                    merged.retain(|(ek, _)| !ek.eq_ignore_ascii_case(k));
+                                    merged.push((k.clone(), v.clone()));
+                                }
+                                let header_entries: Vec<Value> = merged
+                                    .into_iter()
+                                    .map(|(name, value)| json!({ "name": name, "value": value }))
+                                    .collect();
+                                self.send_cdp_fire_and_forget(
+                                    session_id,
+                                    "Fetch.continueRequest",
+                                    json!({
+                                        "requestId": request_id,
+                                        "headers": header_entries,
+                                    }),
+                                );
+                            }
+                        },
+                        None => {
+                            self.send_cdp_fire_and_forget(
+                                session_id,
+                                "Fetch.continueRequest",
+                                json!({ "requestId": request_id }),
+                            );
+                        }
+                    }
+                }
+            }
             "Page.javascriptDialogOpening" => {
                 Self::push_bounded(
                     &mut self.dialogs,
@@ -1543,19 +1839,52 @@ impl CdpSession {
                     }),
                 );
                 if self.auto_dismiss_dialogs {
-                    let dismiss_id = self.next_id;
-                    self.next_id += 1;
-                    if let Ok(payload) = serde_json::to_string(&json!({
-                        "id": dismiss_id,
-                        "method": "Page.handleJavaScriptDialog",
-                        "params": { "accept": false },
-                    })) {
-                        let _ = self.ws.send_text(&payload);
-                    }
+                    self.send_cdp_fire_and_forget(
+                        session_id,
+                        "Page.handleJavaScriptDialog",
+                        json!({ "accept": false }),
+                    );
                 }
             }
             _ => {}
         }
+    }
+
+    fn send_cdp_fire_and_forget(&mut self, session_id: Option<&str>, method: &str, params: Value) {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut envelope = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id
+            && let Some(obj) = envelope.as_object_mut()
+        {
+            obj.insert("sessionId".to_owned(), Value::String(sid.to_owned()));
+        }
+        if let Ok(payload) = serde_json::to_string(&envelope) {
+            let _ = self.ws.send_text(&payload);
+        }
+    }
+
+    fn sync_fetch_routes(&mut self) -> io::Result<()> {
+        if self.routes.is_empty() {
+            let _ = self.call("Fetch.disable", json!({}));
+            return Ok(());
+        }
+        let patterns: Vec<Value> = self
+            .routes
+            .iter()
+            .map(|r| {
+                json!({
+                    "urlPattern": r.url_pattern,
+                    "requestStage": "Request",
+                })
+            })
+            .collect();
+        let _ = self.call("Fetch.enable", json!({ "patterns": patterns }))?;
+        Ok(())
     }
 
     fn drain_events(&mut self, max_wait: Duration) -> io::Result<usize> {
@@ -2852,23 +3181,295 @@ impl CdpSession {
         Ok(json!({ "kind": "evaluated", "value": value }))
     }
 
-    fn screenshot(&mut self, full_page: bool) -> io::Result<Value> {
-        let result = self.call(
-            "Page.captureScreenshot",
-            json!({
-                "format": "png",
-                "captureBeyondViewport": full_page,
-            }),
-        )?;
+    fn element_bounds_in(
+        &mut self,
+        session_id: Option<&str>,
+        target: &Value,
+    ) -> io::Result<(f64, f64, f64, f64)> {
+        let box_model = self.call_session(session_id, "DOM.getBoxModel", target.clone())?;
+        let quad = box_model
+            .pointer("/model/border")
+            .or_else(|| box_model.pointer("/model/content"))
+            .and_then(Value::as_array)
+            .ok_or_else(|| io::Error::other("Element has no visible box model"))?;
+        if quad.len() < 8 {
+            return Err(io::Error::other("Invalid box model quad"));
+        }
+        let coords: Vec<f64> = quad.iter().filter_map(Value::as_f64).collect();
+        if coords.len() < 8 {
+            return Err(io::Error::other("Invalid box model coordinates"));
+        }
+        let xs = [coords[0], coords[2], coords[4], coords[6]];
+        let ys = [coords[1], coords[3], coords[5], coords[7]];
+        let min_x = xs.into_iter().fold(f64::INFINITY, f64::min);
+        let max_x = xs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        let min_y = ys.into_iter().fold(f64::INFINITY, f64::min);
+        let max_y = ys.into_iter().fold(f64::NEG_INFINITY, f64::max);
+        Ok((
+            min_x,
+            min_y,
+            (max_x - min_x).max(0.0),
+            (max_y - min_y).max(0.0),
+        ))
+    }
+
+    fn screenshot(
+        &mut self,
+        full_page: bool,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        annotate: bool,
+    ) -> io::Result<Value> {
+        let mut params = json!({
+            "format": "png",
+            "captureBeyondViewport": full_page,
+        });
+        if ref_id.is_some() || selector.is_some() {
+            let (sid, target) = self.resolve_target_node(ref_id, selector)?;
+            if sid.is_some() {
+                return Err(io::Error::other(
+                    "Element clip screenshots are supported for main-frame elements only",
+                ));
+            }
+            let _ = self.call("DOM.scrollIntoViewIfNeeded", target.clone());
+            let (x, y, width, height) = self.element_bounds_in(None, &target)?;
+            if width < 1.0 || height < 1.0 {
+                return Err(io::Error::other("Target element has zero visible area"));
+            }
+            if let Some(obj) = params.as_object_mut() {
+                obj.insert(
+                    "clip".to_owned(),
+                    json!({
+                        "x": x.max(0.0),
+                        "y": y.max(0.0),
+                        "width": width,
+                        "height": height,
+                        "scale": 1,
+                    }),
+                );
+                obj.insert("captureBeyondViewport".to_owned(), Value::Bool(true));
+            }
+        }
+
+        let mut annotations = Vec::new();
+        if annotate {
+            if self.refs.is_empty() {
+                let mut next_ref = 1_usize;
+                let mut ref_lines = Vec::new();
+                self.collect_ax_refs(None, None, None, &mut next_ref, &mut ref_lines);
+            }
+            let mut main_refs: Vec<(usize, String, i64)> = self
+                .refs
+                .iter()
+                .filter(|(_, target)| target.session_id.is_none())
+                .map(|(k, target)| {
+                    let num = k
+                        .strip_prefix('e')
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(usize::MAX);
+                    (num, k.clone(), target.backend_node_id)
+                })
+                .collect();
+            main_refs.sort_by_key(|(num, _, _)| *num);
+
+            for (_, key, backend_id) in main_refs.into_iter().take(100) {
+                let target = json!({ "backendNodeId": backend_id });
+                if let Ok((x, y, width, height)) = self.element_bounds_in(None, &target) {
+                    if width < 2.0 || height < 2.0 {
+                        continue;
+                    }
+                    if !full_page && (y + height < 0.0 || x + width < 0.0) {
+                        continue;
+                    }
+                    annotations.push(json!({
+                        "ref": key,
+                        "x": x.round(),
+                        "y": y.round(),
+                        "width": width.round(),
+                        "height": height.round(),
+                    }));
+                }
+            }
+            if !annotations.is_empty() {
+                let encoded = serde_json::to_string(&annotations).map_err(io::Error::other)?;
+                let _ = self.eval_isolated(&format!(
+                    "globalThis.__piBrowserLib.showAnnotations({encoded}, {full_page})"
+                ));
+            }
+        }
+
+        let capture_result = self.call("Page.captureScreenshot", params);
+        if annotate {
+            let _ = self.eval_isolated("globalThis.__piBrowserLib.clearAnnotations()");
+        }
+        let result = capture_result?;
         let data = result
             .get("data")
             .and_then(Value::as_str)
             .ok_or_else(|| io::Error::other("Missing screenshot data"))?;
-        Ok(json!({
+        let mut out = json!({
             "kind": "screenshot",
             "mimeType": "image/png",
             "data": data,
+        });
+        if annotate && let Some(obj) = out.as_object_mut() {
+            obj.insert("annotated".to_owned(), json!(annotations.len()));
+            obj.insert("annotations".to_owned(), Value::Array(annotations));
+        }
+        Ok(out)
+    }
+
+    fn print_pdf(
+        &mut self,
+        path: &str,
+        landscape: bool,
+        print_background: bool,
+        scale: f64,
+        page_ranges: Option<&str>,
+    ) -> io::Result<Value> {
+        let mut params = json!({
+            "landscape": landscape,
+            "printBackground": print_background,
+            "scale": scale.clamp(0.1, 2.0),
+            "preferCSSPageSize": true,
+        });
+        if let Some(ranges) = page_ranges
+            && let Some(obj) = params.as_object_mut()
+        {
+            obj.insert("pageRanges".to_owned(), Value::String(ranges.to_owned()));
+        }
+        let result = self.call("Page.printToPDF", params)?;
+        let encoded = result
+            .get("data")
+            .and_then(Value::as_str)
+            .ok_or_else(|| io::Error::other("Missing PDF data"))?;
+        let bytes = base64_decode(encoded).map_err(io::Error::other)?;
+        let target = PathBuf::from(path);
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+        temp.write_all(&bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&target).map_err(|e| e.error)?;
+        let final_path = std::fs::canonicalize(&target).unwrap_or(target);
+        Ok(json!({
+            "kind": "pdf",
+            "path": final_path.to_string_lossy(),
+            "bytes": bytes.len(),
         }))
+    }
+
+    fn downloads(&mut self, wait_ms: u64, clear: bool) -> io::Result<Value> {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        loop {
+            let _ = self.drain_events(Duration::from_millis(40))?;
+            let any_in_progress = self
+                .downloads
+                .values()
+                .any(|entry| entry.state == "inProgress");
+            if wait_ms == 0
+                || Instant::now() >= deadline
+                || (!self.downloads.is_empty() && !any_in_progress)
+            {
+                break;
+            }
+        }
+        let entries: Vec<Value> = self
+            .download_order
+            .iter()
+            .filter_map(|guid| self.downloads.get(guid))
+            .map(|entry| {
+                json!({
+                    "guid": entry.guid,
+                    "url": entry.url,
+                    "suggested_filename": entry.suggested_filename,
+                    "state": entry.state,
+                    "received_bytes": entry.received_bytes,
+                    "total_bytes": entry.total_bytes,
+                    "path": entry.path.to_string_lossy(),
+                })
+            })
+            .collect();
+        if clear {
+            self.downloads.clear();
+            self.download_order.clear();
+        }
+        Ok(json!({
+            "kind": "downloads",
+            "downloads": entries,
+        }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn route(
+        &mut self,
+        action: RouteAction,
+        url_pattern: Option<&str>,
+        mode: RouteMode,
+        status: u16,
+        body: &str,
+        content_type: Option<&str>,
+        headers: &HashMap<String, String>,
+    ) -> io::Result<Value> {
+        match action {
+            RouteAction::List => {
+                let rules: Vec<Value> = self
+                    .routes
+                    .iter()
+                    .map(|r| {
+                        json!({
+                            "url_pattern": r.url_pattern,
+                            "mode": r.mode.as_str(),
+                            "status": r.status,
+                            "content_type": r.content_type,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "kind": "routes",
+                    "action": "list",
+                    "routes": rules,
+                }))
+            }
+            RouteAction::Add => {
+                if self.routes.len() >= ROUTES_MAX {
+                    return Err(io::Error::other(format!(
+                        "At most {ROUTES_MAX} active routes are allowed"
+                    )));
+                }
+                let pattern = url_pattern
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| io::Error::other("route add requires url_pattern"))?;
+                self.routes.push(RouteRule {
+                    url_pattern: pattern.to_owned(),
+                    mode,
+                    status,
+                    body: body.to_owned(),
+                    content_type: content_type.map(str::to_owned),
+                    headers: headers.clone(),
+                });
+                self.sync_fetch_routes()?;
+                Ok(json!({
+                    "kind": "routes",
+                    "action": "add",
+                    "count": self.routes.len(),
+                    "url_pattern": pattern,
+                    "mode": mode.as_str(),
+                }))
+            }
+            RouteAction::Clear => {
+                self.routes.clear();
+                self.sync_fetch_routes()?;
+                Ok(json!({
+                    "kind": "routes",
+                    "action": "clear",
+                    "count": 0,
+                }))
+            }
+        }
     }
 
     fn console(&mut self, clear: bool) -> io::Result<Value> {
@@ -3695,6 +4296,42 @@ mod tests {
         let rendered = payload.to_string();
         assert!(!rendered.contains(&secret));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[hegel::test]
+    fn base64_encode_decode_round_trips(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+
+        let raw: Vec<u8> = tc.draw(gs::vecs(gs::integers::<u8>()).max_size(128));
+        let encoded = base64_encode(&raw);
+        let decoded = base64_decode(&encoded).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(decoded, raw);
+    }
+
+    #[hegel::test]
+    fn wildcard_match_agrees_with_regex(tc: hegel::TestCase) {
+        use hegel::generators as gs;
+
+        let pat_tokens = &["a", "b", "/", ".", "*", "?"];
+        let txt_tokens = &["a", "b", "/", "."];
+        let pat: String = tc
+            .draw(gs::vecs(gs::sampled_from(pat_tokens)).max_size(8))
+            .concat();
+        let text: String = tc
+            .draw(gs::vecs(gs::sampled_from(txt_tokens)).max_size(10))
+            .concat();
+        let mut re_src = String::from("^");
+        for ch in pat.chars() {
+            match ch {
+                '*' => re_src.push_str(".*"),
+                '?' => re_src.push('.'),
+                '.' => re_src.push_str("\\."),
+                other => re_src.push(other),
+            }
+        }
+        re_src.push('$');
+        let re = regex::Regex::new(&re_src).unwrap_or_else(|err| panic!("{err}"));
+        assert_eq!(wildcard_match(&pat, &text), re.is_match(&text));
     }
 
     #[test]

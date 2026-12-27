@@ -269,7 +269,7 @@ fn percent_encode(input: &str) -> String {
     out
 }
 
-fn base64_encode(bytes: &[u8]) -> String {
+pub(crate) fn base64_encode(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -291,6 +291,64 @@ fn base64_encode(bytes: &[u8]) -> String {
         });
     }
     out
+}
+
+pub(crate) fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0_u32;
+    let mut bits = 0_u32;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() {
+            continue;
+        }
+        if byte == b'=' {
+            break;
+        }
+        let val = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(format!("Invalid base64 byte: 0x{byte:02x}")),
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Iterative `*` and `?` wildcard matcher for CDP `Fetch` URL patterns.
+pub(crate) fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0_usize, 0_usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0_usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == b'?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Pure helper library injected on demand inside the isolated CDP world.
@@ -904,6 +962,43 @@ pub(crate) const ISOLATED_LIB_JS: &str = r##"(() => {
     return { records, truncated };
   }
 
+  function showAnnotations(boxes, fullPage) {
+    clearAnnotations();
+    const palette = ["#e11d48", "#2563eb", "#059669", "#d97706", "#7c3aed", "#0891b2"];
+    const root = document.createElement("div");
+    root.id = "__pi_som_overlay";
+    root.setAttribute("data-pi-internal", "1");
+    root.style.cssText = fullPage
+      ? "position:absolute;left:0;top:0;width:0;height:0;pointer-events:none;z-index:2147483647;"
+      : "position:fixed;inset:0;pointer-events:none;z-index:2147483647;overflow:hidden;";
+    const scrollX = fullPage ? window.scrollX : 0;
+    const scrollY = fullPage ? window.scrollY : 0;
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i];
+      const color = palette[i % palette.length];
+      const box = document.createElement("div");
+      box.style.cssText =
+        `position:absolute;left:${b.x + scrollX}px;top:${b.y + scrollY}px;` +
+        `width:${Math.max(2, b.width)}px;height:${Math.max(2, b.height)}px;` +
+        `border:2px solid ${color};box-sizing:border-box;background:${color}18;`;
+      const tag = document.createElement("span");
+      tag.textContent = b.ref;
+      tag.style.cssText =
+        `position:absolute;left:-2px;top:-16px;background:${color};color:#fff;` +
+        `font:700 11px/14px monospace;padding:1px 4px;border-radius:2px;white-space:nowrap;`;
+      box.appendChild(tag);
+      root.appendChild(box);
+    }
+    (document.documentElement || document.body).appendChild(root);
+    return boxes.length;
+  }
+
+  function clearAnnotations() {
+    const existing = document.getElementById("__pi_som_overlay");
+    if (existing) existing.remove();
+    return true;
+  }
+
   globalThis.__piBrowserLib = {
     collectDocument,
     extractSpec,
@@ -913,6 +1008,8 @@ pub(crate) const ISOLATED_LIB_JS: &str = r##"(() => {
     describeEl,
     beginObserve,
     endObserve,
+    showAnnotations,
+    clearAnnotations,
   };
   return true;
 })()"##;
