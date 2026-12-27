@@ -17,11 +17,13 @@ coding agent, backed by persistent NDJSON workers:
   and reload/crash recovery.
 - **`browser` (`browser.js`):** Headless Chromium over Chrome DevTools Protocol
   (CDP) with isolated-world Markdown/`main_only` snapshots, accessibility refs
-  (`e1`, `e2`...), declarative JSON `extract`, `links`/`tables`/`metadata`,
-  settled SPA waits, click hit-testing, action DOM/network deltas, form controls
-  (`fill`/`select`/`check`), `secret_env` redaction, compound `actions`,
-  `network_body`, 1/f pink-noise + minimum-jerk kinematics, tabs, iframes,
-  adblock, auto-dismissing dialogs, and idle reaping.
+  (`e1`, `e2`...) across main documents and cross-origin iframes, declarative
+  JSON `extract`, `links`/`tables`/`metadata`, settled SPA waits, click
+  hit-testing, action DOM/network deltas, form controls
+  (`fill`/`select`/`check`/`upload`), `cookies`, `secret_env` redaction,
+  compound `actions`, `network_body`, 1/f pink-noise + minimum-jerk kinematics
+  (cursor, typing, and wheel scrolling), tabs, adblock, auto-dismissing dialogs,
+  and idle reaping.
 
 ## Install
 

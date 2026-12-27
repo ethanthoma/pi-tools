@@ -22,6 +22,9 @@ const SNAPSHOT_CHARS_MAX: usize = 32_000;
 const NETWORK_BODY_BYTES_DEFAULT: usize = 32 * 1024;
 const NETWORK_BODY_BYTES_MAX: usize = 64 * 1024;
 const ACTIONS_STEPS_MAX: usize = 100;
+const CHILD_SESSIONS_MAX: usize = 16;
+const COOKIES_SET_MAX: usize = 64;
+const UPLOAD_FILES_MAX: usize = 32;
 const IDLE_REAP_SECONDS: u64 = 600;
 const SETTLED_QUIET_MS: u64 = 200;
 const REQUEST_META_MAX: usize = 512;
@@ -88,6 +91,29 @@ enum WaitUntil {
     Load,
     Domcontentloaded,
     None,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum CookieAction {
+    #[default]
+    Get,
+    Set,
+    Delete,
+    Clear,
+}
+
+#[derive(Deserialize)]
+struct CookieInput {
+    name: String,
+    value: String,
+    url: Option<String>,
+    domain: Option<String>,
+    path: Option<String>,
+    secure: Option<bool>,
+    http_only: Option<bool>,
+    same_site: Option<String>,
+    expires: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -243,6 +269,26 @@ enum Request {
         request_id: String,
         #[serde(default = "default_network_body_bytes")]
         max_bytes: usize,
+    },
+    Cookies {
+        #[serde(default)]
+        action: CookieAction,
+        #[serde(default)]
+        urls: Vec<String>,
+        #[serde(default)]
+        cookies: Vec<CookieInput>,
+        name: Option<String>,
+        url: Option<String>,
+        domain: Option<String>,
+        path: Option<String>,
+    },
+    Upload {
+        #[serde(rename = "ref")]
+        ref_id: Option<String>,
+        selector: Option<String>,
+        files: Vec<String>,
+        #[serde(default = "default_true")]
+        observe: bool,
     },
     Dialog {
         #[serde(default = "default_true")]
@@ -618,6 +664,34 @@ fn dispatch(session: &mut Option<CdpSession>, request: Request, depth: u8) -> io
             max_bytes,
         } => require_session(session)?
             .network_body(&request_id, max_bytes.clamp(256, NETWORK_BODY_BYTES_MAX)),
+        Request::Cookies {
+            action,
+            urls,
+            cookies,
+            name,
+            url,
+            domain,
+            path,
+        } => require_session(session)?.cookies(
+            action,
+            &urls,
+            &cookies,
+            name.as_deref(),
+            url.as_deref(),
+            domain.as_deref(),
+            path.as_deref(),
+        ),
+        Request::Upload {
+            ref_id,
+            selector,
+            files,
+            observe,
+        } => require_session(session)?.upload(
+            ref_id.as_deref(),
+            selector.as_deref(),
+            &files,
+            observe,
+        ),
         Request::Dialog {
             accept,
             prompt_text,
@@ -730,12 +804,27 @@ impl PinkNoise {
     }
 }
 
+#[derive(Clone)]
+struct RefTarget {
+    backend_node_id: i64,
+    session_id: Option<String>,
+}
+
+struct FrameSession {
+    target_id: String,
+    url: String,
+    domains_enabled: bool,
+    main_frame_id: Option<String>,
+    isolated_context_id: Option<i64>,
+}
+
 struct CdpSession {
     port: u16,
     target_id: String,
     ws: WsClient,
     next_id: u64,
-    refs: HashMap<String, i64>,
+    refs: HashMap<String, RefTarget>,
+    child_sessions: HashMap<String, FrameSession>,
     console_logs: VecDeque<Value>,
     network_logs: VecDeque<Value>,
     network_seq: u64,
@@ -852,6 +941,7 @@ impl CdpSession {
             ws,
             next_id: 1,
             refs: HashMap::new(),
+            child_sessions: HashMap::new(),
             console_logs: VecDeque::new(),
             network_logs: VecDeque::new(),
             network_seq: 0,
@@ -898,6 +988,14 @@ impl CdpSession {
         let _ = self.call("DOM.enable", json!({}))?;
         let _ = self.call("Network.enable", json!({}))?;
         let _ = self.call("Accessibility.enable", json!({}))?;
+        let _ = self.call(
+            "Target.setAutoAttach",
+            json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": false,
+                "flatten": true,
+            }),
+        );
         // Strip HeadlessChrome from User-Agent and set a realistic desktop viewport.
         if let Ok(version) = self.call("Browser.getVersion", json!({}))
             && let Some(ua) = version.get("userAgent").and_then(Value::as_str)
@@ -928,9 +1026,87 @@ impl CdpSession {
     fn invalidate_world(&mut self) {
         self.isolated_context_id = None;
         self.main_frame_id = None;
+        for child in self.child_sessions.values_mut() {
+            child.isolated_context_id = None;
+            child.main_frame_id = None;
+        }
     }
 
-    fn ensure_isolated_world(&mut self) -> io::Result<i64> {
+    fn ensure_child_domains(&mut self, sid: &str) -> io::Result<()> {
+        if self
+            .child_sessions
+            .get(sid)
+            .is_some_and(|child| child.domains_enabled)
+        {
+            return Ok(());
+        }
+        let _ = self.call_session(Some(sid), "Page.enable", json!({}))?;
+        let _ = self.call_session(Some(sid), "DOM.enable", json!({}))?;
+        let _ = self.call_session(Some(sid), "Accessibility.enable", json!({}))?;
+        if let Some(child) = self.child_sessions.get_mut(sid) {
+            child.domains_enabled = true;
+        }
+        Ok(())
+    }
+
+    fn ensure_isolated_world_in(&mut self, session_id: Option<&str>) -> io::Result<i64> {
+        if let Some(sid) = session_id {
+            self.ensure_child_domains(sid)?;
+            if let Some(ctx_id) = self
+                .child_sessions
+                .get(sid)
+                .and_then(|c| c.isolated_context_id)
+            {
+                return Ok(ctx_id);
+            }
+            let frame_id = match self
+                .child_sessions
+                .get(sid)
+                .and_then(|c| c.main_frame_id.clone())
+            {
+                Some(id) => id,
+                None => {
+                    let tree = self.call_session(Some(sid), "Page.getFrameTree", json!({}))?;
+                    let id = tree
+                        .pointer("/frameTree/frame/id")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| io::Error::other("Missing child iframe main frame id"))?
+                        .to_owned();
+                    if let Some(child) = self.child_sessions.get_mut(sid) {
+                        child.main_frame_id = Some(id.clone());
+                    }
+                    id
+                }
+            };
+            let created = self.call_session(
+                Some(sid),
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": "pi-browser",
+                }),
+            )?;
+            let ctx_id = created
+                .get("executionContextId")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| {
+                    io::Error::other("Missing executionContextId from child isolated world")
+                })?;
+            let _ = self.call_session(
+                Some(sid),
+                "Runtime.evaluate",
+                json!({
+                    "contextId": ctx_id,
+                    "expression": ISOLATED_LIB_JS,
+                    "returnByValue": true,
+                }),
+            )?;
+            if let Some(child) = self.child_sessions.get_mut(sid) {
+                child.isolated_context_id = Some(ctx_id);
+            }
+            return Ok(ctx_id);
+        }
+
         if let Some(ctx_id) = self.isolated_context_id {
             return Ok(ctx_id);
         }
@@ -971,9 +1147,18 @@ impl CdpSession {
     }
 
     fn eval_isolated(&mut self, expression: &str) -> io::Result<Value> {
+        self.eval_isolated_in(None, expression)
+    }
+
+    fn eval_isolated_in(
+        &mut self,
+        session_id: Option<&str>,
+        expression: &str,
+    ) -> io::Result<Value> {
         for attempt in 0..2 {
-            let ctx_id = self.ensure_isolated_world()?;
-            match self.call(
+            let ctx_id = self.ensure_isolated_world_in(session_id)?;
+            match self.call_session(
+                session_id,
                 "Runtime.evaluate",
                 json!({
                     "contextId": ctx_id,
@@ -998,7 +1183,15 @@ impl CdpSession {
                         || msg.contains("Execution context")
                         || msg.contains("-32000")
                     {
-                        self.invalidate_world();
+                        if let Some(sid) = session_id {
+                            if let Some(child) = self.child_sessions.get_mut(sid) {
+                                child.isolated_context_id = None;
+                                child.main_frame_id = None;
+                            }
+                        } else {
+                            self.isolated_context_id = None;
+                            self.main_frame_id = None;
+                        }
                         continue;
                     }
                     return Err(error);
@@ -1009,15 +1202,19 @@ impl CdpSession {
         Err(io::Error::other("Failed to evaluate in isolated world"))
     }
 
-    fn resolve_isolated_object(&mut self, target: &Value) -> io::Result<String> {
+    fn resolve_isolated_object_in(
+        &mut self,
+        session_id: Option<&str>,
+        target: &Value,
+    ) -> io::Result<String> {
         let mut params = target.clone();
         if let Some(obj) = params.as_object_mut() {
             obj.insert(
                 "executionContextId".to_owned(),
-                json!(self.ensure_isolated_world()?),
+                json!(self.ensure_isolated_world_in(session_id)?),
             );
         }
-        let resolved = self.call("DOM.resolveNode", params)?;
+        let resolved = self.call_session(session_id, "DOM.resolveNode", params)?;
         resolved
             .pointer("/object/objectId")
             .and_then(Value::as_str)
@@ -1029,18 +1226,29 @@ impl CdpSession {
         (self.pink.next() + 1.0) * 0.5
     }
 
-    fn move_cursor(&mut self, target_x: f64, target_y: f64) -> io::Result<()> {
+    fn move_cursor_in(
+        &mut self,
+        session_id: Option<&str>,
+        target_x: f64,
+        target_y: f64,
+    ) -> io::Result<()> {
         if !self.humanize {
-            self.cursor_x = target_x;
-            self.cursor_y = target_y;
-            let _ = self.call(
+            if session_id.is_none() {
+                self.cursor_x = target_x;
+                self.cursor_y = target_y;
+            }
+            let _ = self.call_session(
+                session_id,
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": target_x, "y": target_y }),
             )?;
             return Ok(());
         }
-        let start_x = self.cursor_x;
-        let start_y = self.cursor_y;
+        let (start_x, start_y) = if session_id.is_none() {
+            (self.cursor_x, self.cursor_y)
+        } else {
+            ((target_x - 40.0).max(4.0), (target_y - 30.0).max(4.0))
+        };
         let dx = target_x - start_x;
         let dy = target_y - start_y;
         let distance = (dx * dx + dy * dy).sqrt().max(1.0);
@@ -1056,15 +1264,18 @@ impl CdpSession {
             let drift = (arc + self.pink.next() * 14.0) * envelope;
             let x = start_x + dx * s + perp_x * drift;
             let y = start_y + dy * s + perp_y * drift;
-            let _ = self.call(
+            let _ = self.call_session(
+                session_id,
                 "Input.dispatchMouseEvent",
                 json!({ "type": "mouseMoved", "x": x, "y": y }),
             )?;
             let delay = (base_step_ms + self.pink.next() * 3.5).clamp(4.0, 22.0) as u64;
             std::thread::sleep(Duration::from_millis(delay));
         }
-        self.cursor_x = target_x;
-        self.cursor_y = target_y;
+        if session_id.is_none() {
+            self.cursor_x = target_x;
+            self.cursor_y = target_y;
+        }
         Ok(())
     }
 
@@ -1098,20 +1309,86 @@ impl CdpSession {
         let Some(method) = message.get("method").and_then(Value::as_str) else {
             return;
         };
+        let session_id = message.get("sessionId").and_then(Value::as_str);
         let params = message.get("params").unwrap_or(&Value::Null);
         match method {
+            "Target.attachedToTarget" => {
+                let kind = params
+                    .pointer("/targetInfo/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if kind == "iframe"
+                    && self.child_sessions.len() < CHILD_SESSIONS_MAX
+                    && let Some(sid) = params.get("sessionId").and_then(Value::as_str)
+                {
+                    let target_id = params
+                        .pointer("/targetInfo/targetId")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let url = params
+                        .pointer("/targetInfo/url")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    self.child_sessions.insert(
+                        sid.to_owned(),
+                        FrameSession {
+                            target_id,
+                            url,
+                            domains_enabled: false,
+                            main_frame_id: None,
+                            isolated_context_id: None,
+                        },
+                    );
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
+                    self.child_sessions.remove(sid);
+                }
+            }
+            "Target.targetInfoChanged" => {
+                if let Some(tid) = params
+                    .pointer("/targetInfo/targetId")
+                    .and_then(Value::as_str)
+                    && let Some(url) = params.pointer("/targetInfo/url").and_then(Value::as_str)
+                {
+                    for child in self.child_sessions.values_mut() {
+                        if child.target_id == tid {
+                            child.url = url.to_owned();
+                        }
+                    }
+                }
+            }
             "Page.loadEventFired" => {
-                self.load_fired = true;
+                if session_id.is_none() {
+                    self.load_fired = true;
+                }
             }
             "Page.domContentEventFired" => {
-                self.dom_content_loaded = true;
+                if session_id.is_none() {
+                    self.dom_content_loaded = true;
+                }
             }
             "Page.frameNavigated" => {
                 let is_top = params
                     .pointer("/frame/parentId")
                     .and_then(Value::as_str)
                     .is_none();
-                if is_top {
+                if let Some(sid) = session_id {
+                    if let Some(child) = self.child_sessions.get_mut(sid) {
+                        child.isolated_context_id = None;
+                        if let Some(url) = params.pointer("/frame/url").and_then(Value::as_str) {
+                            child.url = url.to_owned();
+                        }
+                        if is_top
+                            && let Some(id) = params.pointer("/frame/id").and_then(Value::as_str)
+                        {
+                            child.main_frame_id = Some(id.to_owned());
+                        }
+                    }
+                } else if is_top {
                     self.isolated_context_id = None;
                     if let Some(id) = params.pointer("/frame/id").and_then(Value::as_str) {
                         self.main_frame_id = Some(id.to_owned());
@@ -1119,7 +1396,13 @@ impl CdpSession {
                 }
             }
             "Runtime.executionContextsCleared" => {
-                self.isolated_context_id = None;
+                if let Some(sid) = session_id {
+                    if let Some(child) = self.child_sessions.get_mut(sid) {
+                        child.isolated_context_id = None;
+                    }
+                } else {
+                    self.isolated_context_id = None;
+                }
             }
             "Runtime.consoleAPICalled" => {
                 let level = params.get("type").and_then(Value::as_str).unwrap_or("log");
@@ -1294,14 +1577,28 @@ impl CdpSession {
     }
 
     fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        self.call_session(None, method, params)
+    }
+
+    fn call_session(
+        &mut self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> io::Result<Value> {
         let id = self.next_id;
         self.next_id += 1;
-        let payload = serde_json::to_string(&json!({
+        let mut envelope = json!({
             "id": id,
             "method": method,
             "params": params,
-        }))
-        .map_err(io::Error::other)?;
+        });
+        if let Some(sid) = session_id
+            && let Some(obj) = envelope.as_object_mut()
+        {
+            obj.insert("sessionId".to_owned(), Value::String(sid.to_owned()));
+        }
+        let payload = serde_json::to_string(&envelope).map_err(io::Error::other)?;
         self.ws.send_text(&payload)?;
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
@@ -1415,18 +1712,25 @@ impl CdpSession {
         Ok(())
     }
 
-    fn begin_action_observation(&mut self, observe: bool) -> Option<(String, u64)> {
+    fn begin_action_observation_in(
+        &mut self,
+        session_id: Option<&str>,
+        observe: bool,
+    ) -> Option<(Option<String>, String, u64)> {
         if !observe {
             return None;
         }
         let (url, _) = self.page_info().unwrap_or_default();
         let net_seq = self.network_seq;
-        let _ = self.eval_isolated("globalThis.__piBrowserLib.beginObserve()");
-        Some((url, net_seq))
+        let _ = self.eval_isolated_in(session_id, "globalThis.__piBrowserLib.beginObserve()");
+        Some((session_id.map(str::to_owned), url, net_seq))
     }
 
-    fn finish_action_observation(&mut self, state: Option<(String, u64)>) -> Option<Value> {
-        let (before_url, before_net_seq) = state?;
+    fn finish_action_observation_in(
+        &mut self,
+        state: Option<(Option<String>, String, u64)>,
+    ) -> Option<Value> {
+        let (session_id, before_url, before_net_seq) = state?;
         let _ = self.drain_events(Duration::from_millis(100));
         if !self.in_flight.is_empty() {
             let _ = self.drain_events(Duration::from_millis(200));
@@ -1436,8 +1740,11 @@ impl CdpSession {
         let dom_delta = if url_changed {
             None
         } else {
-            self.eval_isolated("globalThis.__piBrowserLib.endObserve()")
-                .ok()
+            self.eval_isolated_in(
+                session_id.as_deref(),
+                "globalThis.__piBrowserLib.endObserve()",
+            )
+            .ok()
         };
         let dom_records = dom_delta
             .as_ref()
@@ -1489,12 +1796,15 @@ impl CdpSession {
         &mut self,
         ref_id: Option<&str>,
         selector: Option<&str>,
-    ) -> io::Result<Value> {
+    ) -> io::Result<(Option<String>, Value)> {
         if let Some(ref_id) = ref_id {
-            let backend_id = self.refs.get(ref_id).copied().ok_or_else(|| {
+            let entry = self.refs.get(ref_id).cloned().ok_or_else(|| {
                 io::Error::other(format!("Unknown ref '{ref_id}'. Run snapshot first."))
             })?;
-            Ok(json!({ "backendNodeId": backend_id }))
+            Ok((
+                entry.session_id,
+                json!({ "backendNodeId": entry.backend_node_id }),
+            ))
         } else if let Some(selector) = selector {
             let doc = self.call("DOM.getDocument", json!({ "depth": 1 }))?;
             let root_id = doc
@@ -1509,15 +1819,19 @@ impl CdpSession {
             if node_id == 0 {
                 return Err(io::Error::other(format!("Element not found: {selector}")));
             }
-            Ok(json!({ "nodeId": node_id }))
+            Ok((None, json!({ "nodeId": node_id })))
         } else {
             Err(io::Error::other("Provide either ref or selector"))
         }
     }
 
-    fn element_center(&mut self, target: &Value) -> io::Result<(f64, f64)> {
-        let _ = self.call("DOM.scrollIntoViewIfNeeded", target.clone());
-        let box_model = self.call("DOM.getBoxModel", target.clone())?;
+    fn element_center_in(
+        &mut self,
+        session_id: Option<&str>,
+        target: &Value,
+    ) -> io::Result<(f64, f64)> {
+        let _ = self.call_session(session_id, "DOM.scrollIntoViewIfNeeded", target.clone());
+        let box_model = self.call_session(session_id, "DOM.getBoxModel", target.clone())?;
         let quad = box_model
             .pointer("/model/content")
             .and_then(Value::as_array)
@@ -1534,11 +1848,18 @@ impl CdpSession {
         Ok((x, y))
     }
 
-    fn verify_clickable(&mut self, target: &Value, x: f64, y: f64) -> io::Result<()> {
-        let Ok(object_id) = self.resolve_isolated_object(target) else {
+    fn verify_clickable_in(
+        &mut self,
+        session_id: Option<&str>,
+        target: &Value,
+        x: f64,
+        y: f64,
+    ) -> io::Result<()> {
+        let Ok(object_id) = self.resolve_isolated_object_in(session_id, target) else {
             return Ok(());
         };
-        let result = self.call(
+        let result = self.call_session(
+            session_id,
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
@@ -1594,6 +1915,92 @@ impl CdpSession {
         }))
     }
 
+    fn collect_ax_refs(
+        &mut self,
+        session_id: Option<&str>,
+        frame_id: Option<&str>,
+        iframe_label: Option<&str>,
+        next_ref: &mut usize,
+        ref_lines: &mut Vec<String>,
+    ) {
+        if ref_lines.len() >= 180 {
+            return;
+        }
+        let params = match frame_id {
+            Some(fid) => json!({ "frameId": fid }),
+            None => json!({}),
+        };
+        let Ok(tree) = self.call_session(session_id, "Accessibility.getFullAXTree", params) else {
+            return;
+        };
+        let Some(nodes) = tree.get("nodes").and_then(Value::as_array) else {
+            return;
+        };
+        for node in nodes {
+            if node.get("ignored").and_then(Value::as_bool) == Some(true) {
+                continue;
+            }
+            let role = node
+                .pointer("/role/value")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let interactive = matches!(
+                role,
+                "button"
+                    | "link"
+                    | "textbox"
+                    | "searchbox"
+                    | "combobox"
+                    | "checkbox"
+                    | "radio"
+                    | "menuitem"
+                    | "tab"
+                    | "option"
+                    | "switch"
+                    | "slider"
+            );
+            if !interactive {
+                continue;
+            }
+            let Some(backend_id) = node.get("backendDOMNodeId").and_then(Value::as_i64) else {
+                continue;
+            };
+            let name = node
+                .pointer("/name/value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let value = node
+                .pointer("/value/value")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let ref_key = format!("e{}", *next_ref);
+            *next_ref += 1;
+            self.refs.insert(
+                ref_key.clone(),
+                RefTarget {
+                    backend_node_id: backend_id,
+                    session_id: session_id.map(str::to_owned),
+                },
+            );
+            let suffix = match iframe_label {
+                Some(label) => format!(" [iframe {label}]"),
+                None => String::new(),
+            };
+            if value.is_empty() {
+                ref_lines.push(format!("[{ref_key}] {role} \"{name}\"{suffix}"));
+            } else {
+                ref_lines.push(format!(
+                    "[{ref_key}] {role} \"{name}\" value=\"{value}\"{suffix}"
+                ));
+            }
+            if ref_lines.len() >= 180 {
+                break;
+            }
+        }
+    }
+
     fn snapshot(
         &mut self,
         max_chars: usize,
@@ -1601,6 +2008,7 @@ impl CdpSession {
         main_only: bool,
         include_images: bool,
     ) -> io::Result<Value> {
+        let _ = self.drain_events(Duration::from_millis(20));
         self.refs.clear();
         let opts = json!({
             "format": format.as_str(),
@@ -1611,74 +2019,133 @@ impl CdpSession {
             "({{ url: location.href, title: document.title, body: globalThis.__piBrowserLib.collectDocument(document, {opts}) }})"
         );
         let info = self.eval_isolated(&expr)?;
-        let url = info.get("url").and_then(Value::as_str).unwrap_or("");
-        let title = info.get("title").and_then(Value::as_str).unwrap_or("");
-        let body = info.get("body").and_then(Value::as_str).unwrap_or("");
+        let url = info
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let title = info
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let mut body = info
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+
+        let mut ref_lines = Vec::new();
+        let mut next_ref = 1_usize;
+        self.collect_ax_refs(None, None, None, &mut next_ref, &mut ref_lines);
+
+        // Also inspect attached out-of-process cross-origin iframes (OOPIFs) via flattened CDP sessions.
+        let mut oopif_sids: Vec<(String, String)> = self
+            .child_sessions
+            .iter()
+            .filter(|(_, child)| !child.url.is_empty() && child.url != "about:blank")
+            .map(|(sid, child)| (child.url.clone(), sid.clone()))
+            .collect();
+        oopif_sids.sort();
+
+        let sub_opts = json!({
+            "format": format.as_str(),
+            "main_only": false,
+            "include_images": include_images,
+        });
+        let sub_expr = format!("globalThis.__piBrowserLib.collectDocument(document, {sub_opts})");
+        let mut covered_urls = Vec::new();
+
+        for (frame_url, sid) in oopif_sids {
+            if self.ensure_child_domains(&sid).is_err() {
+                continue;
+            }
+            covered_urls.push(frame_url.clone());
+            if let Ok(val) = self.eval_isolated_in(Some(&sid), &sub_expr)
+                && let Some(sub_body) = val.as_str()
+                && !sub_body.trim().is_empty()
+            {
+                body.push_str(&format!("\n\n[iframe {frame_url}]\n{sub_body}"));
+            }
+            self.collect_ax_refs(
+                Some(&sid),
+                None,
+                Some(&frame_url),
+                &mut next_ref,
+                &mut ref_lines,
+            );
+        }
+
+        // Also inspect in-process cross-origin child frames (e.g. same-site different port) via Page.getFrameTree.
+        if let Ok(tree) = self.call("Page.getFrameTree", json!({})) {
+            let main_origin = tree
+                .pointer("/frameTree/frame/securityOrigin")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let mut in_proc_xorigin = Vec::new();
+            fn gather_child_frames(
+                node: &Value,
+                main_origin: &str,
+                out: &mut Vec<(String, String)>,
+            ) {
+                if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+                    for child in children {
+                        if let Some(frame) = child.get("frame") {
+                            let fid = frame.get("id").and_then(Value::as_str).unwrap_or("");
+                            let furl = frame.get("url").and_then(Value::as_str).unwrap_or("");
+                            let origin = frame
+                                .get("securityOrigin")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !fid.is_empty()
+                                && !furl.is_empty()
+                                && furl != "about:blank"
+                                && origin != main_origin
+                            {
+                                out.push((fid.to_owned(), furl.to_owned()));
+                            }
+                        }
+                        gather_child_frames(child, main_origin, out);
+                    }
+                }
+            }
+            if let Some(root) = tree.get("frameTree") {
+                gather_child_frames(root, &main_origin, &mut in_proc_xorigin);
+            }
+            for (fid, furl) in in_proc_xorigin {
+                if covered_urls.contains(&furl) {
+                    continue;
+                }
+                if let Ok(created) = self.call(
+                    "Page.createIsolatedWorld",
+                    json!({ "frameId": fid, "worldName": "pi-browser" }),
+                ) && let Some(ctx_id) = created.get("executionContextId").and_then(Value::as_i64)
+                {
+                    let _ = self.call(
+                        "Runtime.evaluate",
+                        json!({ "contextId": ctx_id, "expression": ISOLATED_LIB_JS, "returnByValue": true }),
+                    );
+                    if let Ok(res) = self.call(
+                        "Runtime.evaluate",
+                        json!({ "contextId": ctx_id, "expression": &sub_expr, "returnByValue": true }),
+                    ) && let Some(sub_body) = res.pointer("/result/value").and_then(Value::as_str)
+                        && !sub_body.trim().is_empty()
+                    {
+                        body.push_str(&format!("\n\n[iframe {furl}]\n{sub_body}"));
+                    }
+                }
+                self.collect_ax_refs(None, Some(&fid), Some(&furl), &mut next_ref, &mut ref_lines);
+            }
+        }
 
         let mut lines = vec![format!("URL: {url}"), format!("Title: {title}")];
-        if let Ok(tree) = self.call("Accessibility.getFullAXTree", json!({}))
-            && let Some(nodes) = tree.get("nodes").and_then(Value::as_array)
-        {
-            let mut ref_lines = Vec::new();
-            let mut next_ref = 1_usize;
-            for node in nodes {
-                if node.get("ignored").and_then(Value::as_bool) == Some(true) {
-                    continue;
-                }
-                let role = node
-                    .pointer("/role/value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                let interactive = matches!(
-                    role,
-                    "button"
-                        | "link"
-                        | "textbox"
-                        | "searchbox"
-                        | "combobox"
-                        | "checkbox"
-                        | "radio"
-                        | "menuitem"
-                        | "tab"
-                        | "option"
-                        | "switch"
-                        | "slider"
-                );
-                if !interactive {
-                    continue;
-                }
-                let Some(backend_id) = node.get("backendDOMNodeId").and_then(Value::as_i64) else {
-                    continue;
-                };
-                let name = node
-                    .pointer("/name/value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let value = node
-                    .pointer("/value/value")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .trim();
-                let ref_key = format!("e{next_ref}");
-                next_ref += 1;
-                self.refs.insert(ref_key.clone(), backend_id);
-                if value.is_empty() {
-                    ref_lines.push(format!("[{ref_key}] {role} \"{name}\""));
-                } else {
-                    ref_lines.push(format!("[{ref_key}] {role} \"{name}\" value=\"{value}\""));
-                }
-                if ref_lines.len() >= 150 {
-                    break;
-                }
-            }
-            if !ref_lines.is_empty() {
-                lines.push(
-                    "\nInteractive elements (use ref with click/hover/type/fill/select/check):"
-                        .to_owned(),
-                );
-                lines.extend(ref_lines);
-            }
+        if !ref_lines.is_empty() {
+            lines.push(
+                "\nInteractive elements (use ref with click/hover/type/fill/select/check/upload):"
+                    .to_owned(),
+            );
+            lines.extend(ref_lines);
         }
         if !self.dialogs.is_empty() {
             lines.push(format!(
@@ -1755,10 +2222,11 @@ impl CdpSession {
         force: bool,
         observe: bool,
     ) -> io::Result<Value> {
-        let target = self.resolve_target_node(ref_id, selector)?;
-        let (cx, cy) = self.element_center(&target)?;
+        let (session_id, target) = self.resolve_target_node(ref_id, selector)?;
+        let sid = session_id.as_deref();
+        let (cx, cy) = self.element_center_in(sid, &target)?;
         if !force {
-            self.verify_clickable(&target, cx, cy)?;
+            self.verify_clickable_in(sid, &target, cx, cy)?;
         }
         let (x, y) = if self.humanize {
             (
@@ -1768,9 +2236,10 @@ impl CdpSession {
         } else {
             (cx, cy)
         };
-        let obs = self.begin_action_observation(observe);
-        self.move_cursor(x, y)?;
-        let _ = self.call(
+        let obs = self.begin_action_observation_in(sid, observe);
+        self.move_cursor_in(sid, x, y)?;
+        let _ = self.call_session(
+            sid,
             "Input.dispatchMouseEvent",
             json!({
                 "type": "mousePressed",
@@ -1784,7 +2253,8 @@ impl CdpSession {
             let hold = 35 + (self.next_rand() * 50.0) as u64;
             std::thread::sleep(Duration::from_millis(hold));
         }
-        let _ = self.call(
+        let _ = self.call_session(
+            sid,
             "Input.dispatchMouseEvent",
             json!({
                 "type": "mouseReleased",
@@ -1794,7 +2264,7 @@ impl CdpSession {
                 "clickCount": 1,
             }),
         )?;
-        let changes = self.finish_action_observation(obs);
+        let changes = self.finish_action_observation_in(obs);
         let (url, title) = self.page_info()?;
         let mut out = json!({
             "kind": "clicked",
@@ -1812,9 +2282,10 @@ impl CdpSession {
     }
 
     fn hover(&mut self, ref_id: Option<&str>, selector: Option<&str>) -> io::Result<Value> {
-        let target = self.resolve_target_node(ref_id, selector)?;
-        let (x, y) = self.element_center(&target)?;
-        self.move_cursor(x, y)?;
+        let (session_id, target) = self.resolve_target_node(ref_id, selector)?;
+        let sid = session_id.as_deref();
+        let (x, y) = self.element_center_in(sid, &target)?;
+        self.move_cursor_in(sid, x, y)?;
         Ok(json!({ "kind": "hovered", "x": x, "y": y }))
     }
 
@@ -1829,11 +2300,12 @@ impl CdpSession {
         }
     }
 
-    fn dispatch_typed_char(&mut self, ch: char) -> io::Result<()> {
+    fn dispatch_typed_char_in(&mut self, session_id: Option<&str>, ch: char) -> io::Result<()> {
         let mut buf = [0_u8; 4];
         let s = ch.encode_utf8(&mut buf);
         if let Some((code, vk, modifiers)) = ascii_key_spec(ch) {
-            let _ = self.call(
+            let _ = self.call_session(
+                session_id,
                 "Input.dispatchKeyEvent",
                 json!({
                     "type": "keyDown",
@@ -1846,7 +2318,8 @@ impl CdpSession {
                 }),
             )?;
             self.human_pause(16.0, 48.0);
-            let _ = self.call(
+            let _ = self.call_session(
+                session_id,
                 "Input.dispatchKeyEvent",
                 json!({
                     "type": "keyUp",
@@ -1857,14 +2330,19 @@ impl CdpSession {
                 }),
             )?;
         } else {
-            let _ = self.call("Input.insertText", json!({ "text": s }))?;
+            let _ = self.call_session(session_id, "Input.insertText", json!({ "text": s }))?;
         }
         Ok(())
     }
 
-    fn clear_focused_element(&mut self, target: &Value) -> io::Result<()> {
+    fn clear_focused_element_in(
+        &mut self,
+        session_id: Option<&str>,
+        target: &Value,
+    ) -> io::Result<()> {
         // Select all (Ctrl+A) and Backspace via trusted CDP input events.
-        let _ = self.call(
+        let _ = self.call_session(
+            session_id,
             "Input.dispatchKeyEvent",
             json!({
                 "type": "rawKeyDown",
@@ -1875,7 +2353,8 @@ impl CdpSession {
             }),
         );
         self.human_pause(22.0, 55.0);
-        let _ = self.call(
+        let _ = self.call_session(
+            session_id,
             "Input.dispatchKeyEvent",
             json!({
                 "type": "keyUp",
@@ -1886,11 +2365,12 @@ impl CdpSession {
             }),
         );
         self.human_pause(45.0, 105.0);
-        let _ = self.press_key_raw("Backspace");
+        let _ = self.press_key_raw_in(session_id, "Backspace");
         self.human_pause(55.0, 120.0);
         // Fallback clear only when Ctrl+A + Backspace left content behind (e.g. non-text inputs).
-        if let Ok(object_id) = self.resolve_isolated_object(target) {
-            let _ = self.call(
+        if let Ok(object_id) = self.resolve_isolated_object_in(session_id, target) {
+            let _ = self.call_session(
+                session_id,
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": object_id,
@@ -1940,16 +2420,17 @@ impl CdpSession {
             }
         };
 
-        let target = self.resolve_target_node(ref_id, selector)?;
-        let _ = self.call("DOM.scrollIntoViewIfNeeded", target.clone());
-        let _ = self.call("DOM.focus", target.clone())?;
-        let obs = self.begin_action_observation(observe);
+        let (session_id, target) = self.resolve_target_node(ref_id, selector)?;
+        let sid = session_id.as_deref();
+        let _ = self.call_session(sid, "DOM.scrollIntoViewIfNeeded", target.clone());
+        let _ = self.call_session(sid, "DOM.focus", target.clone())?;
+        let obs = self.begin_action_observation_in(sid, observe);
         if clear_first {
-            self.clear_focused_element(&target)?;
+            self.clear_focused_element_in(sid, &target)?;
         }
         if self.humanize && actual_text.chars().count() <= 200 {
             for ch in actual_text.chars() {
-                self.dispatch_typed_char(ch)?;
+                self.dispatch_typed_char_in(sid, ch)?;
                 let tempo = (32.0 + self.pink.next() * 24.0).clamp(14.0, 80.0);
                 let boundary_pause = if ch == ' ' || ch == '.' || ch == ',' {
                     35.0 + self.next_rand() * 55.0
@@ -1959,13 +2440,13 @@ impl CdpSession {
                 std::thread::sleep(Duration::from_millis((tempo + boundary_pause) as u64));
             }
         } else if !actual_text.is_empty() {
-            let _ = self.call("Input.insertText", json!({ "text": actual_text }))?;
+            let _ = self.call_session(sid, "Input.insertText", json!({ "text": actual_text }))?;
         }
         if submit {
             self.human_pause(60.0, 140.0);
-            self.press_key_raw("Enter")?;
+            self.press_key_raw_in(sid, "Enter")?;
         }
-        let changes = self.finish_action_observation(obs);
+        let changes = self.finish_action_observation_in(obs);
         let kind = if clear_first { "filled" } else { "typed" };
         let mut out = json!({
             "kind": kind,
@@ -1992,10 +2473,12 @@ impl CdpSession {
         if value.is_none() && label.is_none() {
             return Err(io::Error::other("Provide value or label for select"));
         }
-        let target = self.resolve_target_node(ref_id, selector)?;
-        let _ = self.call("DOM.scrollIntoViewIfNeeded", target.clone());
-        let object_id = self.resolve_isolated_object(&target)?;
-        let lookup = self.call(
+        let (session_id, target) = self.resolve_target_node(ref_id, selector)?;
+        let sid = session_id.as_deref();
+        let _ = self.call_session(sid, "DOM.scrollIntoViewIfNeeded", target.clone());
+        let object_id = self.resolve_isolated_object_in(sid, &target)?;
+        let lookup = self.call_session(
+            sid,
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
@@ -2052,25 +2535,26 @@ impl CdpSession {
             }));
         }
 
-        let obs = self.begin_action_observation(observe);
+        let obs = self.begin_action_observation_in(sid, observe);
         let mut applied_trusted = false;
         if self.humanize
             && let Some(delta) = info.get("delta").and_then(Value::as_i64)
             && delta.abs() <= 25
-            && self.call("DOM.focus", target.clone()).is_ok()
+            && self.call_session(sid, "DOM.focus", target.clone()).is_ok()
         {
             self.human_pause(35.0, 85.0);
             let arrow = if delta > 0 { "ArrowDown" } else { "ArrowUp" };
             let mut key_ok = true;
             for _ in 0..delta.abs() {
-                if self.press_key_raw(arrow).is_err() {
+                if self.press_key_raw_in(sid, arrow).is_err() {
                     key_ok = false;
                     break;
                 }
                 self.human_pause(30.0, 75.0);
             }
             if key_ok {
-                let verify = self.call(
+                let verify = self.call_session(
+                    sid,
                     "Runtime.callFunctionOn",
                     json!({
                         "objectId": object_id,
@@ -2087,7 +2571,8 @@ impl CdpSession {
             }
         }
         if !applied_trusted {
-            let _ = self.call(
+            let _ = self.call_session(
+                sid,
                 "Runtime.callFunctionOn",
                 json!({
                     "objectId": object_id,
@@ -2101,7 +2586,7 @@ impl CdpSession {
                 }),
             )?;
         }
-        let changes = self.finish_action_observation(obs);
+        let changes = self.finish_action_observation_in(obs);
         let mut out = json!({
             "kind": "selected",
             "value": want_value,
@@ -2123,9 +2608,11 @@ impl CdpSession {
         force: bool,
         observe: bool,
     ) -> io::Result<Value> {
-        let target = self.resolve_target_node(ref_id, selector)?;
-        let object_id = self.resolve_isolated_object(&target)?;
-        let current = self.call(
+        let (session_id, target) = self.resolve_target_node(ref_id, selector)?;
+        let sid = session_id.as_deref();
+        let object_id = self.resolve_isolated_object_in(sid, &target)?;
+        let current = self.call_session(
+            sid,
             "Runtime.callFunctionOn",
             json!({
                 "objectId": object_id,
@@ -2178,7 +2665,7 @@ impl CdpSession {
         Ok(out)
     }
 
-    fn press_key_raw(&mut self, key: &str) -> io::Result<()> {
+    fn press_key_raw_in(&mut self, session_id: Option<&str>, key: &str) -> io::Result<()> {
         let (code, vk) = match key {
             "Enter" => ("Enter", 13),
             "Escape" => ("Escape", 27),
@@ -2191,7 +2678,8 @@ impl CdpSession {
             "Space" | " " => ("Space", 32),
             other => (other, 0),
         };
-        let _ = self.call(
+        let _ = self.call_session(
+            session_id,
             "Input.dispatchKeyEvent",
             json!({
                 "type": "rawKeyDown",
@@ -2201,7 +2689,8 @@ impl CdpSession {
             }),
         )?;
         self.human_pause(20.0, 58.0);
-        let _ = self.call(
+        let _ = self.call_session(
+            session_id,
             "Input.dispatchKeyEvent",
             json!({
                 "type": "keyUp",
@@ -2214,9 +2703,9 @@ impl CdpSession {
     }
 
     fn press_key(&mut self, key: &str, observe: bool) -> io::Result<Value> {
-        let obs = self.begin_action_observation(observe);
-        self.press_key_raw(key)?;
-        let changes = self.finish_action_observation(obs);
+        let obs = self.begin_action_observation_in(None, observe);
+        self.press_key_raw_in(None, key)?;
+        let changes = self.finish_action_observation_in(obs);
         let mut out = json!({ "kind": "key_pressed", "key": key });
         if let Some(delta) = changes
             && let Some(obj) = out.as_object_mut()
@@ -2233,28 +2722,84 @@ impl CdpSession {
         delta_x: f64,
         delta_y: f64,
     ) -> io::Result<Value> {
-        let (x, y) = if ref_id.is_some() || selector.is_some() {
-            let target = self.resolve_target_node(ref_id, selector)?;
-            self.element_center(&target)?
+        let (session_id, cx, cy, jitter) = if ref_id.is_some() || selector.is_some() {
+            let (sid, target) = self.resolve_target_node(ref_id, selector)?;
+            let (x, y) = self.element_center_in(sid.as_deref(), &target)?;
+            (sid, x, y, 4.0)
         } else {
-            (720.0, 450.0)
+            (None, 720.0, 450.0, 24.0)
         };
-        let _ = self.call(
-            "Input.dispatchMouseEvent",
-            json!({
-                "type": "mouseWheel",
-                "x": x,
-                "y": y,
-                "deltaX": delta_x,
-                "deltaY": delta_y,
-            }),
-        )?;
+        let sid = session_id.as_deref();
+        let (x, y) = if self.humanize {
+            (
+                (cx + (self.next_rand() - 0.5) * jitter).max(4.0),
+                (cy + (self.next_rand() - 0.5) * jitter).max(4.0),
+            )
+        } else {
+            (cx, cy)
+        };
+        if self.humanize {
+            self.move_cursor_in(sid, x, y)?;
+        }
+        let magnitude = (delta_x * delta_x + delta_y * delta_y).sqrt();
+        let steps = if !self.humanize || magnitude < 40.0 {
+            1_usize
+        } else {
+            (4.0 + (magnitude / 120.0).ln_1p() * 2.5).clamp(4.0, 8.0) as usize
+        };
+        if steps == 1 {
+            let _ = self.call_session(
+                sid,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": "mouseWheel",
+                    "x": x,
+                    "y": y,
+                    "deltaX": delta_x,
+                    "deltaY": delta_y,
+                }),
+            )?;
+        } else {
+            let weights: Vec<f64> = (0..steps)
+                .map(|i| (std::f64::consts::PI * ((i as f64) + 0.5) / (steps as f64)).sin())
+                .collect();
+            let weight_sum: f64 = weights.iter().sum();
+            let mut sent_x = 0.0_f64;
+            let mut sent_y = 0.0_f64;
+            for (idx, w) in weights.iter().enumerate() {
+                let (step_dx, step_dy) = if idx + 1 == steps {
+                    (delta_x - sent_x, delta_y - sent_y)
+                } else {
+                    let frac = w / weight_sum;
+                    let dx = (delta_x * frac).round();
+                    let dy = (delta_y * frac).round();
+                    sent_x += dx;
+                    sent_y += dy;
+                    (dx, dy)
+                };
+                let _ = self.call_session(
+                    sid,
+                    "Input.dispatchMouseEvent",
+                    json!({
+                        "type": "mouseWheel",
+                        "x": x,
+                        "y": y,
+                        "deltaX": step_dx,
+                        "deltaY": step_dy,
+                    }),
+                )?;
+                if idx + 1 < steps {
+                    self.human_pause(16.0, 48.0);
+                }
+            }
+        }
         Ok(json!({
             "kind": "scrolled",
             "x": x,
             "y": y,
             "delta_x": delta_x,
             "delta_y": delta_y,
+            "steps": steps,
         }))
     }
 
@@ -2368,6 +2913,184 @@ impl CdpSession {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn cookies(
+        &mut self,
+        action: CookieAction,
+        urls: &[String],
+        cookies: &[CookieInput],
+        name: Option<&str>,
+        url: Option<&str>,
+        domain: Option<&str>,
+        path: Option<&str>,
+    ) -> io::Result<Value> {
+        match action {
+            CookieAction::Get => {
+                let params = if urls.is_empty() {
+                    json!({})
+                } else {
+                    json!({ "urls": urls })
+                };
+                let result = self.call("Network.getCookies", params)?;
+                let list = result
+                    .get("cookies")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                Ok(json!({
+                    "kind": "cookies",
+                    "action": "get",
+                    "cookies": list,
+                }))
+            }
+            CookieAction::Set => {
+                if cookies.is_empty() || cookies.len() > COOKIES_SET_MAX {
+                    return Err(io::Error::other(format!(
+                        "cookies set requires 1..={COOKIES_SET_MAX} cookie entries"
+                    )));
+                }
+                let (page_url, _) = self.page_info().unwrap_or_default();
+                let mut payload = Vec::with_capacity(cookies.len());
+                for item in cookies {
+                    let mut obj = serde_json::Map::new();
+                    obj.insert("name".to_owned(), Value::String(item.name.clone()));
+                    obj.insert("value".to_owned(), Value::String(item.value.clone()));
+                    if let Some(ref u) = item.url {
+                        obj.insert("url".to_owned(), Value::String(u.clone()));
+                    } else if item.domain.is_none() && !page_url.is_empty() {
+                        obj.insert("url".to_owned(), Value::String(page_url.clone()));
+                    }
+                    if let Some(ref d) = item.domain {
+                        obj.insert("domain".to_owned(), Value::String(d.clone()));
+                    }
+                    if let Some(ref p) = item.path {
+                        obj.insert("path".to_owned(), Value::String(p.clone()));
+                    }
+                    if let Some(s) = item.secure {
+                        obj.insert("secure".to_owned(), Value::Bool(s));
+                    }
+                    if let Some(h) = item.http_only {
+                        obj.insert("httpOnly".to_owned(), Value::Bool(h));
+                    }
+                    if let Some(ref ss) = item.same_site {
+                        obj.insert("sameSite".to_owned(), Value::String(ss.clone()));
+                    }
+                    if let Some(exp) = item.expires {
+                        obj.insert("expires".to_owned(), json!(exp));
+                    }
+                    payload.push(Value::Object(obj));
+                }
+                let _ = self.call("Network.setCookies", json!({ "cookies": payload }))?;
+                Ok(json!({
+                    "kind": "cookies",
+                    "action": "set",
+                    "count": cookies.len(),
+                }))
+            }
+            CookieAction::Delete => {
+                let cookie_name =
+                    name.ok_or_else(|| io::Error::other("cookies delete requires name"))?;
+                let mut obj = serde_json::Map::new();
+                obj.insert("name".to_owned(), Value::String(cookie_name.to_owned()));
+                if let Some(u) = url {
+                    obj.insert("url".to_owned(), Value::String(u.to_owned()));
+                } else if domain.is_none() {
+                    let (page_url, _) = self.page_info().unwrap_or_default();
+                    if !page_url.is_empty() {
+                        obj.insert("url".to_owned(), Value::String(page_url));
+                    }
+                }
+                if let Some(d) = domain {
+                    obj.insert("domain".to_owned(), Value::String(d.to_owned()));
+                }
+                if let Some(p) = path {
+                    obj.insert("path".to_owned(), Value::String(p.to_owned()));
+                }
+                let _ = self.call("Network.deleteCookies", Value::Object(obj))?;
+                Ok(json!({
+                    "kind": "cookies",
+                    "action": "delete",
+                    "name": cookie_name,
+                }))
+            }
+            CookieAction::Clear => {
+                let _ = self.call("Network.clearBrowserCookies", json!({}))?;
+                Ok(json!({
+                    "kind": "cookies",
+                    "action": "clear",
+                }))
+            }
+        }
+    }
+
+    fn upload(
+        &mut self,
+        ref_id: Option<&str>,
+        selector: Option<&str>,
+        files: &[String],
+        observe: bool,
+    ) -> io::Result<Value> {
+        if files.is_empty() || files.len() > UPLOAD_FILES_MAX {
+            return Err(io::Error::other(format!(
+                "upload requires 1..={UPLOAD_FILES_MAX} file paths"
+            )));
+        }
+        let mut canonical = Vec::with_capacity(files.len());
+        for raw in files {
+            let path = std::fs::canonicalize(raw).map_err(|error| {
+                io::Error::other(format!("Upload file '{raw}' is not accessible: {error}"))
+            })?;
+            let meta = std::fs::metadata(&path)?;
+            if !meta.is_file() {
+                return Err(io::Error::other(format!(
+                    "Upload path '{}' is not a regular file",
+                    path.display()
+                )));
+            }
+            let path_str = path
+                .to_str()
+                .ok_or_else(|| io::Error::other("Upload path is not valid UTF-8"))?;
+            canonical.push(path_str.to_owned());
+        }
+        let (session_id, target) = self.resolve_target_node(ref_id, selector)?;
+        let sid = session_id.as_deref();
+        let object_id = self.resolve_isolated_object_in(sid, &target)?;
+        let check = self.call_session(
+            sid,
+            "Runtime.callFunctionOn",
+            json!({
+                "objectId": object_id,
+                "returnByValue": true,
+                "functionDeclaration": r#"function() {
+                    return this.tagName === "INPUT" && this.type === "file";
+                }"#,
+            }),
+        )?;
+        if check.pointer("/result/value").and_then(Value::as_bool) != Some(true) {
+            return Err(io::Error::other(
+                "Upload target is not an <input type='file'>",
+            ));
+        }
+        let obs = self.begin_action_observation_in(sid, observe);
+        let mut params = target;
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("files".to_owned(), json!(canonical));
+        }
+        let _ = self.call_session(sid, "DOM.setFileInputFiles", params)?;
+        let changes = self.finish_action_observation_in(obs);
+        let mut out = json!({
+            "kind": "uploaded",
+            "count": canonical.len(),
+            "files": canonical,
+        });
+        if let Some(delta) = changes
+            && let Some(obj) = out.as_object_mut()
+        {
+            obj.insert("changes".to_owned(), delta);
+        }
+        Ok(out)
+    }
+
     fn dialog(&mut self, accept: bool, prompt_text: Option<&str>) -> io::Result<Value> {
         let mut params = json!({ "accept": accept });
         if let Some(text) = prompt_text {
@@ -2423,6 +3146,7 @@ impl CdpSession {
         self.ws = WsClient::connect(self.port, &ws_path)?;
         self.target_id = target_id.to_owned();
         self.refs.clear();
+        self.child_sessions.clear();
         self.in_flight.clear();
         self.enable_domains()?;
         Ok(json!({
@@ -2508,6 +3232,7 @@ impl CdpSession {
     }
 
     fn frames(&mut self) -> io::Result<Value> {
+        let _ = self.drain_events(Duration::from_millis(20));
         let tree = self.call("Page.getFrameTree", json!({}))?;
         let mut frames = Vec::new();
         fn walk(node: &Value, out: &mut Vec<Value>) {
@@ -2527,6 +3252,14 @@ impl CdpSession {
         }
         if let Some(root) = tree.get("frameTree") {
             walk(root, &mut frames);
+        }
+        for (sid, child) in &self.child_sessions {
+            frames.push(json!({
+                "id": child.target_id,
+                "session_id": sid,
+                "url": child.url,
+                "cross_origin": true,
+            }));
         }
         Ok(json!({ "kind": "frames", "frames": frames }))
     }

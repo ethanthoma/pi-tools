@@ -1,5 +1,20 @@
+import { homedir } from "node:os";
+import { resolve } from "node:path";
 import { Type } from "typebox";
 import { Worker } from "./worker.js";
+
+/**
+ * @param {string} cwd
+ * @param {string} raw
+ * @returns {string}
+ */
+function resolve_upload_path(cwd, raw) {
+	const cleaned = raw.startsWith("@") ? raw.slice(1) : raw;
+	return resolve(
+		cwd,
+		cleaned.startsWith("~/") ? resolve(homedir(), cleaned.slice(2)) : cleaned,
+	);
+}
 
 const nix_bin = "@piFiles@/bin/pi-browser";
 const binary =
@@ -100,6 +115,7 @@ const output_schema = Type.Union([
 		y: Type.Optional(Type.Number()),
 		delta_x: Type.Number(),
 		delta_y: Type.Number(),
+		steps: Type.Optional(Type.Integer()),
 	}),
 	Type.Object({
 		kind: Type.Literal("waited"),
@@ -123,6 +139,19 @@ const output_schema = Type.Union([
 		base64_encoded: Type.Boolean(),
 		body: Type.String(),
 		truncated: Type.Boolean(),
+	}),
+	Type.Object({
+		kind: Type.Literal("cookies"),
+		action: Type.String(),
+		cookies: Type.Optional(Type.Array(Type.Unknown())),
+		count: Type.Optional(Type.Integer()),
+		name: Type.Optional(Type.String()),
+	}),
+	Type.Object({
+		kind: Type.Literal("uploaded"),
+		count: Type.Integer(),
+		files: Type.Array(Type.String()),
+		changes: Type.Optional(Type.Unknown()),
 	}),
 	Type.Object({
 		kind: Type.Literal("dialog_handled"),
@@ -225,7 +254,7 @@ export default function register_browser(pi) {
 		outputSchema: output_schema,
 		label: "Browser",
 		description:
-			"Control headless Chromium over Chrome DevTools Protocol (CDP) with isolated-world Markdown/main_only snapshots, accessibility refs (e1, e2...), declarative JSON extract, links/tables/metadata, settled SPA waits, click hit-testing, action DOM/network deltas, form controls (fill/select/check), secret_env redaction, compound actions, network response bodies, tabs, iframes, and screenshots.",
+			"Control headless Chromium over Chrome DevTools Protocol (CDP) with isolated-world Markdown/main_only snapshots, accessibility refs (e1, e2...) across main page and cross-origin iframes, declarative JSON extract, links/tables/metadata, settled SPA waits, click hit-testing, action DOM/network deltas, form controls (fill/select/check/upload), cookies, secret_env redaction, compound actions, network response bodies, tabs, iframes, and screenshots.",
 		promptSnippet:
 			"Browse, scrape structured data, and interact with JS-rendered pages over CDP",
 		promptGuidelines: [
@@ -257,6 +286,8 @@ export default function register_browser(pi) {
 					Type.Literal("console"),
 					Type.Literal("network"),
 					Type.Literal("network_body"),
+					Type.Literal("cookies"),
+					Type.Literal("upload"),
 					Type.Literal("dialog"),
 					Type.Literal("tabs"),
 					Type.Literal("new_tab"),
@@ -272,7 +303,7 @@ export default function register_browser(pi) {
 				],
 				{
 					description:
-						"Send only fields for this operation. navigate: url, wait_ms, wait_until (settled|load|domcontentloaded|none), snapshot, format (markdown|text), main_only, max_chars, cdp_url, profile_dir, block_ads, auto_dismiss_dialogs, humanize, enable_console, allow_file, block_private_networks, allowed_origins. snapshot: format, main_only, include_images, max_chars. extract: spec (selector JSON). links/tables: limit. click: ref/selector, force, observe. hover: ref/selector. type/fill: ref/selector, text or secret_env, submit, observe. select: ref/selector, value or label, observe. check: ref/selector, checked, force, observe. press_key: key, observe. scroll: ref/selector (optional container), delta_x, delta_y. wait: selector, text, ms, timeout_ms. eval: expression. screenshot: full_page. console/network: clear. network_body: request_id, max_bytes. dialog: accept, prompt_text. new_tab: url. switch_tab/close_tab: target_id. reload: ignore_cache. viewport: width, height, mobile. actions: steps (array of browser request objects). metadata/tabs/back/forward/frames/close: no fields.",
+						"Send only fields for this operation. navigate: url, wait_ms, wait_until (settled|load|domcontentloaded|none), snapshot, format (markdown|text), main_only, max_chars, cdp_url, profile_dir, block_ads, auto_dismiss_dialogs, humanize, enable_console, allow_file, block_private_networks, allowed_origins. snapshot: format, main_only, include_images, max_chars. extract: spec (selector JSON). links/tables: limit. click: ref/selector, force, observe. hover: ref/selector. type/fill: ref/selector, text or secret_env, submit, observe. select: ref/selector, value or label, observe. check: ref/selector, checked, force, observe. upload: ref/selector, files, observe. press_key: key, observe. scroll: ref/selector (optional container), delta_x, delta_y. wait: selector, text, ms, timeout_ms. eval: expression. screenshot: full_page. console/network: clear. network_body: request_id, max_bytes. cookies: action (get|set|delete|clear), urls, cookies, name, url, domain, path. dialog: accept, prompt_text. new_tab: url. switch_tab/close_tab: target_id. reload: ignore_cache. viewport: width, height, mobile. actions: steps (array of browser request objects). metadata/tabs/back/forward/frames/close: no fields.",
 				},
 			),
 			url: Type.Optional(Type.String({ maxLength: 4096 })),
@@ -361,6 +392,42 @@ export default function register_browser(pi) {
 			full_page: Type.Optional(Type.Boolean()),
 			clear: Type.Optional(Type.Boolean()),
 			request_id: Type.Optional(Type.String({ maxLength: 256 })),
+			action: Type.Optional(
+				Type.Union([
+					Type.Literal("get"),
+					Type.Literal("set"),
+					Type.Literal("delete"),
+					Type.Literal("clear"),
+				]),
+			),
+			urls: Type.Optional(
+				Type.Array(Type.String({ maxLength: 4096 }), { maxItems: 64 }),
+			),
+			cookies: Type.Optional(
+				Type.Array(
+					Type.Object({
+						name: Type.String({ minLength: 1, maxLength: 256 }),
+						value: Type.String({ maxLength: 8192 }),
+						url: Type.Optional(Type.String({ maxLength: 4096 })),
+						domain: Type.Optional(Type.String({ maxLength: 512 })),
+						path: Type.Optional(Type.String({ maxLength: 1024 })),
+						secure: Type.Optional(Type.Boolean()),
+						http_only: Type.Optional(Type.Boolean()),
+						same_site: Type.Optional(Type.String({ maxLength: 32 })),
+						expires: Type.Optional(Type.Number()),
+					}),
+					{ minItems: 1, maxItems: 64 },
+				),
+			),
+			name: Type.Optional(Type.String({ maxLength: 256 })),
+			domain: Type.Optional(Type.String({ maxLength: 512 })),
+			path: Type.Optional(Type.String({ maxLength: 1024 })),
+			files: Type.Optional(
+				Type.Array(Type.String({ minLength: 1, maxLength: 4096 }), {
+					minItems: 1,
+					maxItems: 32,
+				}),
+			),
 			accept: Type.Optional(Type.Boolean()),
 			prompt_text: Type.Optional(Type.String({ maxLength: 4096 })),
 			target_id: Type.Optional(Type.String({ maxLength: 256 })),
@@ -371,26 +438,36 @@ export default function register_browser(pi) {
 				}),
 			),
 		}),
-		async execute(_id, params, signal) {
+		async execute(_id, params, signal, _on_update, context) {
 			const { timeout_ms, ...request } = params;
 			const waiting = request.operation === "wait";
+			/**
+			 * @param {Record<string, unknown>} step
+			 * @returns {Record<string, unknown>}
+			 */
+			const normalize_step = (step) => {
+				if (step.operation === "navigate" && step.chromium === undefined) {
+					return { ...step, chromium };
+				}
+				if (step.operation === "upload" && Array.isArray(step.files)) {
+					return {
+						...step,
+						files: step.files.map((item) =>
+							typeof item === "string"
+								? resolve_upload_path(context.cwd, item)
+								: item,
+						),
+					};
+				}
+				return step;
+			};
 			/** @type {Record<string, unknown>} */
-			let payload = request;
-			if (request.operation === "navigate") {
-				payload = { ...request, chromium };
-			} else if (
-				request.operation === "actions" &&
-				Array.isArray(request.steps)
-			) {
+			let payload = normalize_step(request);
+			if (request.operation === "actions" && Array.isArray(request.steps)) {
 				payload = {
 					...request,
 					steps: request.steps.map((step) =>
-						step &&
-						typeof step === "object" &&
-						step.operation === "navigate" &&
-						step.chromium === undefined
-							? { ...step, chromium }
-							: step,
+						step && typeof step === "object" ? normalize_step(step) : step,
 					),
 				};
 			}
