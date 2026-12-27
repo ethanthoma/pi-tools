@@ -4,7 +4,7 @@
  * @typedef {{ state: string, exit_code?: number | null, signal?: number | null, message?: string | null, elapsed_ms?: number, log_bytes: number, log_complete?: boolean }} MonitorCompletion
  * @typedef {{ sequence: number, kind: string, condition_id?: string | null, active?: boolean | null, stream?: string | null, log_offset: number, preview: string, preview_lossy: boolean, preview_truncated: boolean, completion?: MonitorCompletion | null }} MonitorEvent
  * @typedef {{ id: string, sequences: number[], call_id: string }} MonitorReceipt
- * @typedef {{ position?: number, metadata: MonitorMetadata, directory: string, events: MonitorEvent[], completion?: MonitorCompletion, foreground: boolean, consumed: Set<number>, changed: Promise<void>, change: () => void, retired: boolean, watcher?: import("node:fs").FSWatcher, refresh?: Promise<void>, fault?: string }} MonitorJob
+ * @typedef {{ position?: number, metadata: MonitorMetadata, directory: string, events: MonitorEvent[], completion?: MonitorCompletion, foreground: boolean, consumed: Set<number>, changed: Promise<void>, change: () => void, retired: boolean, watcher?: import("node:fs").FSWatcher, refresh?: Promise<void>, refresh_again?: boolean, refresh_recover?: boolean, fault?: string }} MonitorJob
  */
 
 import { spawn } from "node:child_process";
@@ -701,7 +701,11 @@ export default function register_monitor(pi) {
 	/** @param {MonitorJob} job @param {boolean} [recover] */
 	async function refresh(job, recover = false) {
 		if (job.retired) return;
-		if (job.refresh) return job.refresh;
+		if (job.refresh) {
+			job.refresh_again = true;
+			if (recover) job.refresh_recover = true;
+			return job.refresh;
+		}
 		const operation = (async () => {
 			try {
 				await fs.access(join(job.directory, "metadata.json"));
@@ -811,6 +815,12 @@ export default function register_monitor(pi) {
 			throw error;
 		} finally {
 			job.refresh = undefined;
+			if (job.refresh_again && !job.retired) {
+				const again_recover = Boolean(job.refresh_recover);
+				job.refresh_again = false;
+				job.refresh_recover = false;
+				void refresh(job, again_recover).catch(report);
+			}
 		}
 	}
 	/** @param {MonitorMetadata} metadata @param {string} directory @param {boolean} [foreground] */

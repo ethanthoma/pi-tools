@@ -302,6 +302,7 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 		const ready = await current.monitor({
 			operation: "run",
 			command: "printf READY; sleep 30",
+			yield_ms: 5000,
 			conditions: [{ id: "server", kind: "ready", pattern: "READY" }],
 		});
 		assert.equal(
