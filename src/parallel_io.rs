@@ -805,6 +805,9 @@ pub(crate) struct WindowReadResult {
     pub end_line: Option<u64>,
     pub total_lines: u64,
     pub next_line: Option<u64>,
+    pub byte_offset: Option<u64>,
+    pub next_byte_offset: Option<u64>,
+    pub line_truncated: bool,
     pub complete: bool,
 }
 
@@ -813,6 +816,7 @@ pub(crate) fn read_window_indexed(
     file: &File,
     metadata: &Metadata,
     offset: u64,
+    byte_offset: u64,
     limit: u32,
     max_bytes: usize,
 ) -> Result<WindowReadResult> {
@@ -831,6 +835,12 @@ pub(crate) fn read_window_indexed(
         ));
     }
     if offset == index.total_lines + 1 {
+        if byte_offset > 0 {
+            return Err(Failure::new(
+                "invalid_range",
+                "byte_offset is non-zero at EOF",
+            ));
+        }
         let current_metadata = fs::metadata(path).map_err(operational)?;
         if !same_file_state(metadata, &current_metadata) {
             return Err(Failure::new(
@@ -845,11 +855,53 @@ pub(crate) fn read_window_indexed(
             end_line: None,
             total_lines: index.total_lines,
             next_line: None,
+            byte_offset: None,
+            next_byte_offset: None,
+            line_truncated: false,
             complete: index.total_lines == 0,
         });
     }
 
     let start_byte = byte_offset_of_line(bytes, &index, offset - 1)?;
+    let first_line_end = match memchr::memchr(b'\n', &bytes[start_byte..]) {
+        Some(rel) => start_byte + rel + 1,
+        None => bytes.len(),
+    };
+    let first_line_bytes = &bytes[start_byte..first_line_end];
+    if byte_offset > 0 || first_line_bytes.len() > max_bytes {
+        let (bo, chunk_end, truncated) =
+            crate::slice_line_utf8(first_line_bytes, byte_offset, max_bytes)?;
+        let current_metadata = fs::metadata(path).map_err(operational)?;
+        if !same_file_state(metadata, &current_metadata) {
+            return Err(Failure::new(
+                "file_changed",
+                "File changed during the read. Retry the read.",
+            ));
+        }
+        let content = std::str::from_utf8(&first_line_bytes[bo..chunk_end])
+            .map_err(|_| Failure::new("unsupported_encoding", "File is not NUL-free UTF-8 text"))?
+            .to_owned();
+        let next_line = if truncated {
+            Some(offset)
+        } else if offset < index.total_lines {
+            Some(offset + 1)
+        } else {
+            None
+        };
+        return Ok(WindowReadResult {
+            revision: index.revision.clone(),
+            content,
+            start_line: offset,
+            end_line: Some(offset),
+            total_lines: index.total_lines,
+            next_line,
+            byte_offset: (truncated || bo > 0).then_some(bo as u64),
+            next_byte_offset: truncated.then_some(chunk_end as u64),
+            line_truncated: truncated,
+            complete: offset == 1 && bo == 0 && !truncated && index.total_lines == 1,
+        });
+    }
+
     let mut byte_end = start_byte;
     let mut captured_lines = 0_u64;
     let mut pos = start_byte;
@@ -859,19 +911,6 @@ pub(crate) fn read_window_indexed(
             None => bytes.len(),
         };
         if line_end - start_byte > max_bytes {
-            if captured_lines == 0 {
-                let exact_len = line_end - start_byte;
-                let hint = crate::read_budget_hint(
-                    exact_len,
-                    "Use a command to extract part of this line.",
-                );
-                return Err(Failure::new(
-                    "line_too_large",
-                    format!(
-                        "Line {offset} is {exact_len} bytes, exceeding max_bytes={max_bytes}. {hint}"
-                    ),
-                ));
-            }
             break;
         }
         byte_end = line_end;
@@ -898,8 +937,76 @@ pub(crate) fn read_window_indexed(
         end_line: (captured_lines > 0).then_some(end),
         total_lines: index.total_lines,
         next_line: (end < index.total_lines).then_some(end + 1),
+        byte_offset: None,
+        next_byte_offset: None,
+        line_truncated: false,
         complete: offset == 1 && end == index.total_lines,
     })
+}
+
+/// Approximate upper bound on JSON-escaped byte length for a UTF-8 slice.
+fn json_escaped_len(bytes: &[u8]) -> usize {
+    let mut len = 0_usize;
+    for &b in bytes {
+        len += match b {
+            b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
+            0x00..=0x1f => 6,
+            _ => 1,
+        };
+    }
+    len
+}
+
+/// Clip an oversized search match/context slice to a UTF-8-safe window centered on `match_offset`
+/// so long minified or transcript lines always return a clean snippet instead of failing.
+pub(crate) fn clip_match_slice(
+    slice: &[u8],
+    match_offset: usize,
+    max_bytes: usize,
+) -> Option<String> {
+    let safe_json_max = max_bytes.min(OUTPUT_BYTES_MAX) / 2;
+    if slice.len() <= safe_json_max && json_escaped_len(slice) <= safe_json_max {
+        return std::str::from_utf8(slice).ok().map(str::to_owned);
+    }
+    let mut budget = max_bytes.min(2048);
+    let focus = match_offset.min(slice.len());
+    let (start, end) = loop {
+        let half = budget / 2;
+        let mut s = focus.saturating_sub(half);
+        let mut e = (s + budget).min(slice.len());
+        if e == slice.len() {
+            s = e.saturating_sub(budget);
+        }
+        while s < e && (slice[s] & 0b1100_0000) == 0b1000_0000 {
+            s += 1;
+        }
+        while e > s && e < slice.len() && (slice[e] & 0b1100_0000) == 0b1000_0000 {
+            e -= 1;
+        }
+        if json_escaped_len(&slice[s..e]) <= safe_json_max || budget <= 128 {
+            break (s, e);
+        }
+        budget /= 2;
+    };
+    let text = std::str::from_utf8(&slice[start..end]).ok()?;
+    let mut out = String::with_capacity(text.len() + 8);
+    if start > 0 {
+        out.push('…');
+    }
+    out.push_str(text);
+    if end < slice.len() {
+        if out.ends_with('\n') {
+            out.pop();
+            out.push('…');
+            out.push('\n');
+        } else {
+            out.push('…');
+            if slice.ends_with(b"\n") {
+                out.push('\n');
+            }
+        }
+    }
+    Some(out)
 }
 
 // ============================================================================
@@ -1036,13 +1143,13 @@ fn extract_mapped_hits(
         }
 
         let slice = &bytes[ctx_start..ctx_end];
-        let content = if slice.len() > OUTPUT_BYTES_MAX {
-            ParallelMatchContent::TooLarge
-        } else if let Ok(text) = std::str::from_utf8(slice) {
-            hits_bytes += text.len();
-            ParallelMatchContent::Text(text.to_owned())
-        } else {
-            ParallelMatchContent::TooLarge
+        let match_rel = match_pos.saturating_sub(ctx_start);
+        let content = match clip_match_slice(slice, match_rel, OUTPUT_BYTES_MAX) {
+            Some(text) => {
+                hits_bytes += text.len();
+                ParallelMatchContent::Text(text)
+            }
+            None => ParallelMatchContent::TooLarge,
         };
 
         hits.push(SlabHit {

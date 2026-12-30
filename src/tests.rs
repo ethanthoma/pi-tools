@@ -73,43 +73,58 @@ fn check_read_contract(source: &str, limit: u32, budget: usize) -> TestResult {
     fs::write(&path, source)?;
     let lines: Vec<_> = source.split_inclusive('\n').collect();
     let mut offset = 1_u64;
+    let mut byte_offset = 0_u64;
     let mut assembled = String::new();
+    let page_budget = budget.clamp(4, OUTPUT_BYTES_MAX);
     loop {
         let start = (offset - 1) as usize;
         let first_line_bytes = lines.get(start).map_or(0, |line| line.len());
-        let page_budget = budget.max(first_line_bytes).min(OUTPUT_BYTES_MAX);
-        let page = read_file(&path, ReadMode::Window, offset, limit, page_budget);
-        if first_line_bytes > OUTPUT_BYTES_MAX {
-            let refusal = page.err().ok_or("Split an oversized line")?;
-            assert_eq!(refusal.error, "line_too_large");
-            assert!(!refusal.message.contains("Retry"));
-            break;
-        }
         let Response::Read {
             content,
             next_line,
+            next_byte_offset,
+            line_truncated,
             complete,
             ..
-        } = page?
+        } = read_file_chunked(
+            &path,
+            ReadMode::Window,
+            offset,
+            byte_offset,
+            limit,
+            page_budget,
+        )?
         else {
             return Err("Expected window".into());
         };
-        let mut expected = String::new();
-        for line in lines[start..].iter().take(limit as usize) {
-            if expected.len() + line.len() > page_budget {
-                break;
+        assert!(content.len() <= page_budget);
+        if byte_offset == 0 && first_line_bytes <= page_budget {
+            let mut expected = String::new();
+            for line in lines[start..].iter().take(limit as usize) {
+                if expected.len() + line.len() > page_budget {
+                    break;
+                }
+                expected.push_str(line);
             }
-            expected.push_str(line);
+            assert_eq!(content, expected);
+            assert!(!line_truncated);
+            assert_eq!(next_byte_offset, None);
+            assert_eq!(complete, offset == 1 && content == source);
         }
-        assert_eq!(content, expected);
-        assert_eq!(complete, offset == 1 && content == source);
         assembled.push_str(&content);
         let Some(next) = next_line else {
             assert_eq!(assembled, source);
             break;
         };
-        assert!(next > offset && next <= lines.len() as u64);
-        offset = next;
+        if let Some(next_bo) = next_byte_offset {
+            assert_eq!(next, offset);
+            assert!(next_bo > byte_offset);
+            byte_offset = next_bo;
+        } else {
+            assert!(next > offset && next <= lines.len() as u64);
+            offset = next;
+            byte_offset = 0;
+        }
     }
     for max_bytes in [budget, source.len().clamp(1, OUTPUT_BYTES_MAX)] {
         match read_file(&path, ReadMode::Complete, 1, limit, max_bytes) {
@@ -383,11 +398,11 @@ fn streaming_read_matches_snapshot_read(tc: hegel::TestCase) {
     let path = directory.path().join("sample.txt");
     fs::write(&path, &source).unwrap_or_else(|error| panic!("{error}"));
 
-    let expected = read_file(&path, ReadMode::Window, offset, limit, max_bytes);
+    let expected = read_file_chunked(&path, ReadMode::Window, offset, 0, limit, max_bytes);
     let (canonical, file, metadata) =
         open_regular_file(&path).unwrap_or_else(|error| panic!("{error}"));
     let actual =
-        parallel_io::read_window_indexed(&canonical, &file, &metadata, offset, limit, max_bytes)
+        parallel_io::read_window_indexed(&canonical, &file, &metadata, offset, 0, limit, max_bytes)
             .map(|window| Response::Read {
                 path: canonical,
                 revision: window.revision,
@@ -396,6 +411,9 @@ fn streaming_read_matches_snapshot_read(tc: hegel::TestCase) {
                 end_line: window.end_line,
                 total_lines: window.total_lines,
                 next_line: window.next_line,
+                byte_offset: window.byte_offset,
+                next_byte_offset: window.next_byte_offset,
+                line_truncated: window.line_truncated,
                 complete: window.complete,
             });
 

@@ -1289,7 +1289,7 @@ pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
                         return Err(Failure::new("invalid_cursor", "Cursor line is past EOF"));
                     }
                     // Match-first SIMD fast path: jump straight to matching lines.
-                    let matching_lines: Vec<usize> = match &matcher {
+                    let matching_lines: Vec<(usize, usize)> = match &matcher {
                         ByteMatcher::LiteralCs(_) | ByteMatcher::LiteralCi(_) => {
                             let bytes = observed.content.as_bytes();
                             let mut pos = if start < lines.len() {
@@ -1306,36 +1306,43 @@ pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
                                 if line_idx >= lines.len() {
                                     break;
                                 }
-                                hits.push(line_idx);
+                                hits.push((line_idx, found_at));
                                 pos = lines[line_idx].end;
                             }
                             hits
                         }
                         ByteMatcher::Regex(regex) => (start..lines.len())
-                            .filter(|&line_index| {
-                                regex.is_match(
-                                    observed.content[lines[line_index].clone()].as_bytes(),
-                                )
+                            .filter_map(|line_index| {
+                                let range = &lines[line_index];
+                                regex
+                                    .find(observed.content[range.clone()].as_bytes())
+                                    .map(|m| (line_index, range.start + m.start()))
                             })
                             .collect(),
                     };
-                    for line_index in matching_lines {
+                    for (line_index, found_at) in matching_lines {
                         let first = line_index.saturating_sub(request.context as usize);
                         let end = (line_index + request.context as usize + 1).min(lines.len());
-                        let content = &observed.content[lines[first].start..lines[end - 1].end];
-                        if content.len() > OUTPUT_BYTES_MAX {
-                            return Err(Failure::new(
+                        let ctx_start = lines[first].start;
+                        let raw_slice = &observed.content.as_bytes()[ctx_start..lines[end - 1].end];
+                        let content = parallel_io::clip_match_slice(
+                            raw_slice,
+                            found_at.saturating_sub(ctx_start),
+                            OUTPUT_BYTES_MAX,
+                        )
+                        .ok_or_else(|| {
+                            Failure::new(
                                 "result_too_large",
-                                "A matching line/context exceeds 32 KiB. Reduce context or inspect that file separately.",
-                            ));
-                        }
+                                "A matching line/context could not be sliced cleanly.",
+                            )
+                        })?;
                         let item = ContentMatch {
                             path: observed.path.clone(),
                             revision: observed.revision.clone(),
                             line: line_index as u64 + 1,
                             start_line: first as u64 + 1,
                             end_line: end as u64,
-                            content: content.to_owned(),
+                            content,
                         };
                         if push_search_match(
                             &mut page,

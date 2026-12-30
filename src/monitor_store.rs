@@ -12,8 +12,8 @@ const SERVICES: usize = 2;
 pub const EVENTS_MAX: usize = 256;
 pub const JOURNAL_BYTES_MAX: u64 = 1024 * 1024;
 const LOG_BUDGET: u64 = 256 * 1024 * 1024;
-const RETAINED_MAX: usize = 128;
-const RETAINED_PER_OWNER_MAX: usize = 32;
+const RETAINED_MAX: usize = 1024;
+const RETAINED_PER_OWNER_MAX: usize = 128;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -54,11 +54,18 @@ pub fn atomic_json(path: &Path, data: &impl Serialize) -> io::Result<()> {
 }
 
 pub fn log_size(path: &Path) -> io::Result<u64> {
-    match fs::metadata(path) {
-        Ok(metadata) => Ok(metadata.len()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(0),
-        Err(error) => Err(error),
-    }
+    let active = match fs::metadata(path) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    let prev = path.with_file_name("output.log.prev");
+    let rotated = match fs::metadata(&prev) {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error),
+    };
+    Ok(active.saturating_add(rotated))
 }
 
 pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> io::Result<T> {
@@ -176,41 +183,52 @@ pub fn reserve(request: Reservation) -> io::Result<serde_json::Value> {
     if path.try_exists()? {
         return Err(io::Error::other("Monitor id already exists"));
     }
-    // Never wait for a controller's lease while holding the registry lock.
+    // Global FIFO ring eviction: any completed, delivered job can roll off when
+    // global count or disk budget is exceeded, even if its owner session is open.
+    // Running jobs and unacknowledged completions remain protected by
+    // `remove_completed()` (supervisor.lock + completion.json) and the `delivered` marker.
     candidates.sort_unstable();
     for (_, path, size) in candidates {
-        if (count < RETAINED_MAX || owned.len() >= RETAINED_PER_OWNER_MAX) && bytes <= LOG_BUDGET {
+        if count < RETAINED_MAX && bytes <= LOG_BUDGET {
             break;
         }
-        let Some(parent) = path.parent() else {
-            continue;
-        };
-        let lease = private_file(&parent.join("owner.lock"))?;
-        if lease.try_lock().is_ok() && remove_completed(&path)? {
+        if remove_completed(&path)? {
             count -= 1;
             bytes = bytes.saturating_sub(size);
         }
     }
-    let mut evicted = None;
+    let mut evicted_ids: Vec<String> = Vec::new();
     if count >= RETAINED_MAX || owned.len() >= RETAINED_PER_OWNER_MAX || bytes > LOG_BUDGET {
+        let mut owned_count = owned.len();
         for id in &request.acknowledged {
+            if count < RETAINED_MAX && owned_count < RETAINED_PER_OWNER_MAX && bytes <= LOG_BUDGET {
+                break;
+            }
             if !owned.contains(OsStr::new(id)) {
                 continue;
             }
             let candidate = owner.join(id);
             let size = log_size(&candidate.join("output.log"))?;
-            if bytes.saturating_sub(size) <= LOG_BUDGET && remove_completed(&candidate)? {
-                evicted = Some(id);
-                break;
+            if remove_completed(&candidate)? {
+                count = count.saturating_sub(1);
+                owned_count = owned_count.saturating_sub(1);
+                bytes = bytes.saturating_sub(size);
+                evicted_ids.push(id.clone());
             }
         }
-        if evicted.is_none() {
+        if count >= RETAINED_MAX || owned_count >= RETAINED_PER_OWNER_MAX || bytes > LOG_BUDGET {
+            let guidance = if owned_count > 0 {
+                "Use status, then forget a completed job."
+            } else {
+                "Active or unacknowledged jobs in other sessions hold the budget; prune or finish them."
+            };
             return Ok(serde_json::json!({
                 "kind": "error", "error": "monitor_limit",
-                "message": format!("No acknowledged completion can be reclaimed. Retained {count}/{RETAINED_MAX} globally, {}/{RETAINED_PER_OWNER_MAX} here. Use status, then forget a completed job.",owned.len())
+                "message": format!("No acknowledged completion can be reclaimed. Retained {count}/{RETAINED_MAX} globally, {owned_count}/{RETAINED_PER_OWNER_MAX} here. {guidance}")
             }));
         }
     }
+    let evicted = evicted_ids.first().cloned();
     directory(&owner)?;
     fs::DirBuilder::new().mode(0o700).create(&path)?;
     if let Err(error) = atomic_json(&path.join("metadata.json"), metadata) {
@@ -218,7 +236,9 @@ pub fn reserve(request: Reservation) -> io::Result<serde_json::Value> {
         return Err(error);
     }
     File::open(owner)?.sync_all()?;
-    Ok(serde_json::json!({"kind": "reserved", "directory": path, "evicted": evicted}))
+    Ok(
+        serde_json::json!({"kind": "reserved", "directory": path, "evicted": evicted, "evicted_ids": evicted_ids}),
+    )
 }
 
 pub struct Journal {

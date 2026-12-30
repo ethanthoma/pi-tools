@@ -262,19 +262,17 @@ fn search_bounds_are_explicit_and_pagination_does_not_lose_matches() -> TestResu
     assert!(cursor.is_none());
     assert_eq!(count, 100);
     for content in [
-        format!("hit{}", "x".repeat(OUTPUT_BYTES_MAX)),
+        format!("{}hit{}", "x".repeat(OUTPUT_BYTES_MAX), "y".repeat(4096)),
         format!("hit{}", "\t".repeat(OUTPUT_BYTES_MAX / 2)),
     ] {
         fs::write(directory.path().join("too-long"), content)?;
         let mut request = search_request(directory.path(), "hit");
         request.scope.include.push("too-long".into());
-        assert_eq!(
-            search(request)
-                .err()
-                .ok_or("Expected bounded context refusal")?
-                .error,
-            "result_too_large"
-        );
+        let page = search(request)?;
+        assert_eq!(page.matches.len(), 1);
+        assert!(page.matches[0].content.contains("hit"));
+        assert!(page.matches[0].content.contains('…'));
+        assert!(serde_json::to_vec(&crate::Response::Searched(page))?.len() <= OUTPUT_BYTES_MAX);
     }
     Ok(())
 }

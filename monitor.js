@@ -77,7 +77,7 @@ const completion_schema = Type.Object(
 		signal: Type.Optional(Type.Union([Type.Integer(), Type.Null()])),
 		message: Type.Optional(Type.String()),
 		elapsed_ms: Type.Integer({ minimum: 0 }),
-		log_bytes: Type.Integer({ minimum: 0, maximum: 8 * 1024 * 1024 }),
+		log_bytes: Type.Integer({ minimum: 0 }),
 		log_complete: Type.Boolean(),
 	},
 	object_options,
@@ -100,7 +100,7 @@ const event_schema = Type.Object(
 		stream: Type.Optional(
 			Type.Union([Type.Literal("stdout"), Type.Literal("stderr")]),
 		),
-		log_offset: Type.Integer({ minimum: 0, maximum: 8 * 1024 * 1024 }),
+		log_offset: Type.Integer({ minimum: 0 }),
 		preview: Type.String(),
 		preview_lossy: Type.Boolean(),
 		preview_truncated: Type.Boolean(),
@@ -225,7 +225,7 @@ const summary_schema = Type.Object(
 const snapshot_schema = Type.Object(
 	{
 		...summary_schema.properties,
-		log_bytes: Type.Integer({ minimum: 0, maximum: 8 * 1024 * 1024 }),
+		log_bytes: Type.Integer({ minimum: 0 }),
 		preview: Type.String(),
 		preview_offset: Type.Integer({ minimum: 0 }),
 		preview_lossy: Type.Boolean(),
@@ -347,6 +347,23 @@ async function bounded_json(path) {
 }
 /** @param {MonitorJob} job @param {number | undefined} offset @param {number} max_bytes */
 async function log_window(job, offset, max_bytes) {
+	let base_offset = 0;
+	let split_offset = 0;
+	try {
+		const ring = await bounded_json(join(job.directory, "log_ring.json"));
+		if (
+			ring &&
+			typeof ring.base_offset === "number" &&
+			typeof ring.split_offset === "number" &&
+			ring.base_offset >= 0 &&
+			ring.split_offset >= ring.base_offset
+		) {
+			base_offset = ring.base_offset;
+			split_offset = ring.split_offset;
+		}
+	} catch (error) {
+		if (!missing(error)) throw error;
+	}
 	let file;
 	try {
 		file = await fs.open(join(job.directory, "output.log"), "r");
@@ -369,21 +386,62 @@ async function log_window(job, offset, max_bytes) {
 		};
 	}
 	try {
-		const log_bytes = (await file.stat()).size;
-		const start = offset ?? Math.max(0, log_bytes - max_bytes);
+		const active_size = (await file.stat()).size;
+		const log_bytes = split_offset + active_size;
+		const start =
+			offset === undefined
+				? Math.max(base_offset, log_bytes - max_bytes)
+				: Math.max(base_offset, offset);
 		if (start > log_bytes)
 			throw new Error("invalid_offset: offset exceeds observed log size");
-		const buffer = Buffer.alloc(Math.min(max_bytes, log_bytes - start));
-		const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
-		const bytes = buffer.subarray(0, bytesRead);
+		const wanted = Math.min(max_bytes, log_bytes - start);
+		/** @type {Buffer[]} */
+		const chunks = [];
+		let cursor = start;
+		let remaining = wanted;
+		if (cursor < split_offset && remaining > 0) {
+			let prev;
+			try {
+				prev = await fs.open(join(job.directory, "output.log.prev"), "r");
+			} catch (error) {
+				if (!missing(error)) throw error;
+			}
+			if (prev) {
+				try {
+					const prev_size = (await prev.stat()).size;
+					const prev_pos = cursor - base_offset;
+					const prev_avail = Math.max(0, prev_size - prev_pos);
+					const take = Math.min(remaining, split_offset - cursor, prev_avail);
+					if (take > 0) {
+						const buf = Buffer.alloc(take);
+						const { bytesRead } = await prev.read(buf, 0, take, prev_pos);
+						chunks.push(buf.subarray(0, bytesRead));
+						cursor += bytesRead;
+						remaining -= bytesRead;
+					}
+				} finally {
+					await prev.close();
+				}
+			} else {
+				cursor = split_offset;
+			}
+		}
+		if (cursor >= split_offset && remaining > 0) {
+			const active_pos = cursor - split_offset;
+			const buf = Buffer.alloc(remaining);
+			const { bytesRead } = await file.read(buf, 0, remaining, active_pos);
+			chunks.push(buf.subarray(0, bytesRead));
+			cursor += bytesRead;
+		}
+		const bytes = Buffer.concat(chunks);
 		const content = bytes.toString("utf8");
 		return {
 			offset: start,
-			next_offset: start + bytesRead,
+			next_offset: start + bytes.length,
 			log_bytes,
 			content,
 			lossy: !Buffer.from(content).equals(bytes),
-			eof: start + bytesRead >= log_bytes,
+			eof: start + bytes.length >= log_bytes,
 		};
 	} finally {
 		await file.close();
@@ -466,8 +524,15 @@ export default function register_monitor(pi) {
 				)
 			)
 				continue;
-			await fs.writeFile(join(job.directory, "delivered"), "", { mode: 0o600 });
-			marked.add(job);
+			try {
+				await fs.writeFile(join(job.directory, "delivered"), "", {
+					mode: 0o600,
+				});
+				marked.add(job);
+			} catch (error) {
+				if (missing(error)) retire(job);
+				else throw error;
+			}
 		}
 	}
 	let last_report_msg = "";
@@ -1051,8 +1116,15 @@ export default function register_monitor(pi) {
 				typeof reservation.directory !== "string"
 			)
 				throw new Error("Invalid supervisor reservation");
-			const evicted = jobs.get(reservation.evicted);
-			if (evicted) retire(evicted);
+			const evicted_ids = Array.isArray(reservation.evicted_ids)
+				? reservation.evicted_ids
+				: reservation.evicted
+					? [reservation.evicted]
+					: [];
+			for (const evicted_id of evicted_ids) {
+				const evicted = jobs.get(evicted_id);
+				if (evicted) retire(evicted);
+			}
 			const job = attach(metadata, reservation.directory, true);
 			let grace_timer;
 			const abort = () => {

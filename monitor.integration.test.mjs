@@ -312,7 +312,8 @@ await test("monitor transitions, durable recovery, ownership and bounded command
 		);
 		assert.equal(ready.conditions[0].active, true);
 		const listing = await current.monitor({ operation: "list" });
-		assert.equal(listing.capacity.limit, 128);
+		assert.equal(listing.capacity.limit, 1024);
+		assert.equal(listing.capacity.session_limit, 128);
 		assert.ok(listing.capacity.retained >= 1);
 		assert.equal(listing.kind, "jobs");
 		assert.equal(ready.events[0].kind, "ready");
@@ -840,7 +841,11 @@ setInterval(()=>{},1000);
 			return job;
 		};
 		const oldest = await run();
-		for (let i = 0; i < 30; i++) await run();
+		for (let i = 0; i < 126; i += 6) {
+			await Promise.all(
+				Array.from({ length: Math.min(6, 126 - i) }, () => run()),
+			);
+		}
 		await access(oldest.log_path);
 		await run();
 		await assert.rejects(access(oldest.log_path), { code: "ENOENT" });

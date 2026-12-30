@@ -91,6 +91,8 @@ enum Request {
         mode: ReadMode,
         #[serde(default = "one")]
         offset: u64,
+        #[serde(default)]
+        byte_offset: u64,
         #[serde(default = "window_lines_default")]
         limit: u32,
         #[serde(default)]
@@ -143,6 +145,12 @@ enum Response {
         end_line: Option<u64>,
         total_lines: u64,
         next_line: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        byte_offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_byte_offset: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        line_truncated: bool,
         complete: bool,
     },
     Edited {
@@ -219,6 +227,7 @@ fn execute(request: Request) -> Result<Response> {
             path,
             mode,
             offset,
+            byte_offset,
             limit,
             max_bytes,
         } => {
@@ -226,7 +235,7 @@ fn execute(request: Request) -> Result<Response> {
                 ReadMode::Window => OUTPUT_BYTES_MAX,
                 ReadMode::Complete => COMPLETE_BYTES_MAX,
             });
-            read_file(&path, mode, offset, limit, budget)
+            read_file_chunked(&path, mode, offset, byte_offset, limit, budget)
         }
         Request::Edit {
             path,
@@ -347,14 +356,61 @@ fn read_budget_hint_for(size: usize, ceiling: usize, fallback: &str) -> String {
     }
 }
 
-pub(crate) fn read_budget_hint(size: usize, fallback: &str) -> String {
-    read_budget_hint_for(size, OUTPUT_BYTES_MAX, fallback)
+pub(crate) fn slice_line_utf8(
+    line: &[u8],
+    byte_offset: u64,
+    max_bytes: usize,
+) -> Result<(usize, usize, bool)> {
+    let bo = usize::try_from(byte_offset)
+        .map_err(|_| Failure::new("invalid_range", "byte_offset exceeds line length"))?;
+    if bo > line.len() {
+        return Err(Failure::new(
+            "invalid_range",
+            format!(
+                "byte_offset {byte_offset} exceeds line length {} bytes",
+                line.len()
+            ),
+        ));
+    }
+    if bo < line.len() && (line[bo] & 0b1100_0000) == 0b1000_0000 {
+        return Err(Failure::new(
+            "invalid_range",
+            "byte_offset must fall on a UTF-8 character boundary",
+        ));
+    }
+    let remaining = &line[bo..];
+    if remaining.len() <= max_bytes {
+        return Ok((bo, line.len(), false));
+    }
+    let mut end = max_bytes;
+    while end > 0 && (remaining[end] & 0b1100_0000) == 0b1000_0000 {
+        end -= 1;
+    }
+    if end == 0 {
+        return Err(Failure::new(
+            "invalid_budget",
+            "max_bytes is smaller than a single UTF-8 character",
+        ));
+    }
+    Ok((bo, bo + end, true))
 }
 
+#[cfg(test)]
 fn read_file(
     path: &Path,
     mode: ReadMode,
     offset: u64,
+    limit: u32,
+    max_bytes: usize,
+) -> Result<Response> {
+    read_file_chunked(path, mode, offset, 0, limit, max_bytes)
+}
+
+fn read_file_chunked(
+    path: &Path,
+    mode: ReadMode,
+    offset: u64,
+    byte_offset: u64,
     limit: u32,
     max_bytes: usize,
 ) -> Result<Response> {
@@ -394,6 +450,7 @@ fn read_file(
                 &file,
                 &metadata,
                 offset,
+                byte_offset,
                 limit,
                 max_bytes,
             )?;
@@ -405,6 +462,9 @@ fn read_file(
                 end_line: window.end_line,
                 total_lines: window.total_lines,
                 next_line: window.next_line,
+                byte_offset: window.byte_offset,
+                next_byte_offset: window.next_byte_offset,
+                line_truncated: window.line_truncated,
                 complete: window.complete,
             });
         }
@@ -438,27 +498,53 @@ fn read_file(
                     ),
                 ));
             }
-            let mut end = start;
-            let byte_start = lines
-                .get(start)
-                .map_or(snapshot.content.len(), |line| line.start);
-            for line in lines.iter().skip(start).take(limit as usize) {
-                if line.end - byte_start > max_bytes {
-                    break;
+            if start == lines.len() {
+                if byte_offset > 0 {
+                    return Err(Failure::new(
+                        "invalid_range",
+                        "byte_offset is non-zero at EOF",
+                    ));
                 }
-                end += 1;
+                (start, start)
+            } else {
+                let first_line = &lines[start];
+                let first_bytes = &snapshot.content.as_bytes()[first_line.clone()];
+                if byte_offset > 0 || first_bytes.len() > max_bytes {
+                    let (bo, chunk_end, truncated) =
+                        slice_line_utf8(first_bytes, byte_offset, max_bytes)?;
+                    let chunk =
+                        &snapshot.content[first_line.start + bo..first_line.start + chunk_end];
+                    let next_line = if truncated {
+                        Some(offset)
+                    } else if offset < total_lines {
+                        Some(offset + 1)
+                    } else {
+                        None
+                    };
+                    return Ok(Response::Read {
+                        path: snapshot.path,
+                        revision: snapshot.revision,
+                        content: chunk.to_owned(),
+                        start_line: offset,
+                        end_line: Some(offset),
+                        total_lines,
+                        next_line,
+                        byte_offset: (truncated || bo > 0).then_some(bo as u64),
+                        next_byte_offset: truncated.then_some(chunk_end as u64),
+                        line_truncated: truncated,
+                        complete: offset == 1 && bo == 0 && !truncated && total_lines == 1,
+                    });
+                }
+                let mut end = start;
+                let byte_start = first_line.start;
+                for line in lines.iter().skip(start).take(limit as usize) {
+                    if line.end - byte_start > max_bytes {
+                        break;
+                    }
+                    end += 1;
+                }
+                (start, end)
             }
-            if end == start && start < lines.len() {
-                let size = lines[start].len();
-                let hint = read_budget_hint(size, "Use a command to extract part of this line.");
-                return Err(Failure::new(
-                    "line_too_large",
-                    format!(
-                        "Line {offset} is {size} bytes, exceeding max_bytes={max_bytes}. {hint}"
-                    ),
-                ));
-            }
-            (start, end)
         }
     };
     let byte_start = lines
@@ -480,6 +566,9 @@ fn read_file(
         end_line: (end > start).then_some(end as u64),
         total_lines,
         next_line: (end < lines.len()).then_some(end as u64 + 1),
+        byte_offset: None,
+        next_byte_offset: None,
+        line_truncated: false,
         complete: start == 0 && end == lines.len(),
     })
 }

@@ -483,6 +483,9 @@ const text_schema = Type.Object({
 	end_line: Type.Union([line, Type.Null()]),
 	total_lines: Type.Integer({ minimum: 0 }),
 	next_line: Type.Union([line, Type.Null()]),
+	byte_offset: Type.Optional(Type.Integer({ minimum: 0 })),
+	next_byte_offset: Type.Optional(Type.Integer({ minimum: 0 })),
+	line_truncated: Type.Optional(Type.Boolean()),
 	complete: Type.Boolean(),
 });
 const image_schema = Type.Object({
@@ -611,7 +614,11 @@ function tool_result(data, numbered = true) {
 					: data.content;
 			const range =
 				data.end_line === null ? "EOF" : `${data.start_line}-${data.end_line}`;
-			text = `${data.path}\nrevision: ${data.revision}\nlines: ${range} of ${data.total_lines}\ncomplete: ${data.complete}, next_line: ${data.next_line}\n\n${body}`;
+			const chunk_info =
+				data.line_truncated || data.byte_offset !== undefined
+					? `, byte_offset: ${data.byte_offset ?? 0}, next_byte_offset: ${data.next_byte_offset ?? null}`
+					: "";
+			text = `${data.path}\nrevision: ${data.revision}\nlines: ${range} of ${data.total_lines}\ncomplete: ${data.complete}, next_line: ${data.next_line}${chunk_info}\n\n${body}`;
 			break;
 		}
 		case "edited":
@@ -850,12 +857,12 @@ export default function register(pi) {
 		name: "read",
 		label: "Read",
 		description:
-			"Read UTF-8 text of any size with a revision and exact, unannotated structured content. Window mode streams and indexes files in parallel across all cores, returning whole lines within 32 KiB and at most 1000 lines, with next_line for continuation. Complete mode returns the entire file up to 256 KiB or a size error, never partial content. Images use Pi's built-in reader.",
+			"Read UTF-8 text of any size with a revision and exact, unannotated structured content. Window mode streams and indexes files in parallel across all cores, returning whole lines within 32 KiB and at most 1000 lines, and UTF-8 byte-chunking arbitrarily long single lines via byte_offset/next_byte_offset without erroring. Complete mode returns the entire file up to 256 KiB or a size error, never partial content. Images use Pi's built-in reader.",
 		promptSnippet: "Read text with revisions, explicit completeness, or images",
 		promptGuidelines: [
-			"Use read instead of shell cat, sed, head, or tail to inspect files of any size (via offset/limit). Batch multiple reads and searches in codemode instead of chaining shell commands.",
+			"Use read instead of shell cat, sed, head, or tail to inspect files of any size (via offset/limit, or byte_offset for giant single lines). Batch multiple reads and searches in codemode instead of chaining shell commands.",
 			"Read relevant content before editing and copy its revision. Search revisions also cover the lines returned in a match. In codemode, read returns an object: use result.content, not the whole result, as file text. Check kind and complete before parsing a whole document.",
-			"Use read mode=complete for whole files or JSON up to 256 KiB. For larger files, use window mode or jq for JSON. Window reads return next_line without adding annotations to content.",
+			"Use read mode=complete for whole files or JSON up to 256 KiB. For larger files, use window mode (follow next_line and next_byte_offset) or jq for JSON. Window reads return next_line without adding annotations to content.",
 		],
 		parameters: Type.Object({
 			path: Type.String(),
@@ -863,6 +870,13 @@ export default function register(pi) {
 				Type.Union([Type.Literal("window"), Type.Literal("complete")]),
 			),
 			offset: Type.Optional(line),
+			byte_offset: Type.Optional(
+				Type.Integer({
+					minimum: 0,
+					description:
+						"0-based UTF-8 byte offset within offset line when streaming an oversized single line",
+				}),
+			),
 			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 1000 })),
 			max_bytes: Type.Optional(Type.Integer({ minimum: 1, maximum: 262144 })),
 		}),
@@ -967,7 +981,14 @@ export default function register(pi) {
 			failure_schema,
 		]),
 		async execute(_id, params, signal, _on_update, context) {
-			if (params.patch !== undefined || params.operation === "apply_patch") {
+			const has_patch =
+				typeof params.patch === "string" && params.patch.trim().length > 0;
+			if (
+				params.operation === "apply_patch" ||
+				(has_patch &&
+					params.operation !== "edit" &&
+					params.operation !== "create")
+			) {
 				return tool_result(
 					await request(
 						{
@@ -992,9 +1013,16 @@ export default function register(pi) {
 				const operation =
 					params.operation ??
 					(params.content !== undefined && !params.changes ? "create" : "edit");
-				return tool_result(
-					await request({ ...params, operation, path }, signal),
-				);
+				const payload =
+					operation === "create"
+						? { operation, path, content: params.content ?? "" }
+						: {
+								operation,
+								path,
+								revision: params.revision,
+								changes: params.changes,
+							};
+				return tool_result(await request(payload, signal));
 			});
 		},
 	});

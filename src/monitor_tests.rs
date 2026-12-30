@@ -91,24 +91,36 @@ fn exit_and_cancellation_clean_up_descendants_even_when_term_is_ignored() -> Tes
 }
 
 #[test]
-fn timeout_and_output_quota_are_terminal_and_never_overrun_the_log() -> TestResult {
+fn timeout_is_terminal_and_large_output_rolls_through_ring_buffer() -> TestResult {
     let directory = tempfile::tempdir()?;
     let mut timed = request(directory.path(), "sleep 30");
     timed.timeout_seconds = 1;
     let completion = supervise(timed)?;
     assert!(matches!(completion.outcome, Outcome::TimedOut));
+
+    // Emit > 9 MiB of output (> 2x 4 MiB segments): command must finish cleanly
+    // without being killed, total log_bytes reflects all emitted bytes, and disk
+    // usage stays bounded to <= 2 segments (8 MiB).
     let directory = tempfile::tempdir()?;
     let completion = supervise(request(
         directory.path(),
-        "while :; do printf '%16384s' x; done",
+        "i=0; while [ $i -lt 580 ]; do printf '%16384s' x; i=$((i+1)); done; printf 'TAIL_MARKER\\n'",
     ))?;
-    assert!(matches!(completion.outcome, Outcome::OutputLimit));
+    assert!(matches!(
+        completion.outcome,
+        Outcome::Exited {
+            exit_code: Some(0),
+            ..
+        }
+    ));
     assert!(!completion.log_complete);
-    assert_eq!(completion.log_bytes, LOG_BYTES_MAX);
-    assert_eq!(
-        fs::metadata(directory.path().join("output.log"))?.len(),
-        LOG_BYTES_MAX
-    );
+    assert!(completion.log_bytes > LOG_SEGMENT_BYTES * 2);
+    let on_disk = store::log_size(&directory.path().join("output.log"))?;
+    assert!(on_disk <= LOG_SEGMENT_BYTES * 2);
+    let active = fs::read_to_string(directory.path().join("output.log"))?;
+    assert!(active.ends_with("TAIL_MARKER\n"));
+    assert!(directory.path().join("output.log.prev").exists());
+    assert!(directory.path().join("log_ring.json").exists());
     Ok(())
 }
 
@@ -383,28 +395,30 @@ fn registry_retention_and_global_running_limits_are_shared_across_sessions() -> 
     drop(slots);
     assert!(store::acquire(directory.path(), &job, false)?.is_some());
     let root = directory.path();
-    for index in 0..128 {
-        let job = reservation(root, index / 32, index);
-        let result = store::reserve(job)?;
-        assert_eq!(result["kind"], "reserved");
+    let completion_bytes = serde_json::to_vec(&Completion::failed("done".into()))?;
+    // Seed 1024 retained jobs across 8 owners directly (fast without 1024 fsyncs).
+    for index in 0..1024_u32 {
+        let meta = reservation(root, index / 128, index).metadata;
+        let p = root.join(&meta.owner).join(&meta.id);
+        fs::create_dir_all(&p)?;
+        fs::write(p.join("metadata.json"), serde_json::to_vec(&meta)?)?;
     }
-    let mut extra = reservation(root, 4, 128);
+    let mut extra = reservation(root, 8, 1024);
     let first = reservation(root, 0, 0).metadata;
     let path = root.join(&first.owner).join(&first.id);
-    store::inspect(&path)?;
-    extra.acknowledged.push(first.id);
+    fs::write(path.join("completion.json"), &completion_bytes)?;
+    extra.acknowledged.push(first.id.clone());
+    // Unacknowledged (no delivered marker) job in another owner is NOT reclaimed.
     let blocked = store::reserve(extra)?;
     assert_eq!(blocked["error"], "monitor_limit");
+    // Once delivered, it IS reclaimed even when its owner still holds owner.lock!
     std::fs::write(path.join("delivered"), b"")?;
-    let lease = store::private_file(&root.join(first.owner).join("owner.lock"))?;
+    let lease = store::private_file(&root.join(&first.owner).join("owner.lock"))?;
     lease.lock()?;
-    assert_eq!(
-        store::reserve(reservation(root, 4, 128))?["error"],
-        "monitor_limit"
-    );
-    drop(lease);
-    let resumed = store::reserve(reservation(root, 4, 128))?;
+    let resumed = store::reserve(reservation(root, 8, 1024))?;
     assert_eq!(resumed["kind"], "reserved");
+    assert!(!path.exists());
+    drop(lease);
     Ok(())
 }
 
@@ -438,8 +452,8 @@ fn pressure_reclaims_only_the_oldest_eligible_job(tc: hegel::TestCase) {
     use hegel::generators as gs;
     let states = tc.draw(
         gs::vecs(gs::sampled_from(&[Running, Unread, Leased, Acknowledged]))
-            .min_size(31)
-            .max_size(32),
+            .min_size(127)
+            .max_size(128),
     );
     check_pressure(&states).unwrap_or_else(|error| panic!("{error}"));
 }
@@ -448,7 +462,7 @@ fn check_pressure(states: &[JobState]) -> TestResult {
     let directory = tempfile::tempdir()?;
     let root = directory.path();
     let mut leases = Vec::new();
-    let mut next = reservation(root, 0, 32);
+    let mut next = reservation(root, 0, 128);
     let owner = root.join(&next.metadata.owner);
     let completion = serde_json::to_vec(&Completion::failed("generated failure".into()))?;
     let mut paths = Vec::new();
@@ -469,7 +483,7 @@ fn check_pressure(states: &[JobState]) -> TestResult {
         }
         paths.push(path);
     }
-    let full = states.len() == 32;
+    let full = states.len() == 128;
     let expected = states
         .iter()
         .position(|state| *state == JobState::Acknowledged)

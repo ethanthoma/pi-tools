@@ -94,12 +94,11 @@ Nested bash calls share a 15-second foreground deadline in codemode. Use monitor
 for longer waits. Partial results list successful file calls, which are not
 rolled back by later failures.
 
-Use `list` for jobs and global capacity. The monitor retains up to 32 jobs per
-session and 128 globally. At global pressure or above 256 MiB of logs, a new run
-can reclaim delivered completions from sessions without a controller. Delivery
-requires every non-start event in committed history. The requesting session can
-also replace its oldest acknowledged completion. Running jobs and unacknowledged
-results are protected. If nothing qualifies, the command does not start.
+Use `list` for jobs and global capacity. Completed, delivered jobs roll off a
+global FIFO ring buffer (up to 1024 retained globally, 128 per session, and 256
+MiB of logs) automatically — including from active sessions — while running jobs
+and unacknowledged results stay protected. Individual job logs roll through a
+two-segment 8 MiB ring buffer on disk instead of terminating chatty commands.
 
 ### Browser (CDP)
 

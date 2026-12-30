@@ -17,7 +17,7 @@ mod store;
 mod types;
 use types::{Completion, Condition, Event, EventKind, Outcome, Stream};
 
-const LOG_BYTES_MAX: u64 = 8 * 1024 * 1024;
+const LOG_SEGMENT_BYTES: u64 = 4 * 1024 * 1024;
 const STOP_GRACE: Duration = Duration::from_millis(500);
 
 #[derive(Deserialize)]
@@ -283,10 +283,15 @@ fn capture(mut stream: impl Read + Send + 'static, source: Stream, sender: SyncS
 
 struct Recorder<'a> {
     log: File,
+    log_path: PathBuf,
     engine: conditions::Engine,
     journal: &'a mut store::Journal,
     open_streams: u8,
     bytes: u64,
+    segment_bytes: u64,
+    base_offset: u64,
+    split_offset: u64,
+    rotated: bool,
     stop: Option<Outcome>,
 }
 
@@ -302,17 +307,53 @@ impl Recorder<'_> {
         Ok(())
     }
 
+    fn rotate_log(&mut self) -> io::Result<()> {
+        self.log.sync_data()?;
+        let prev_path = self.log_path.with_file_name("output.log.prev");
+        std::fs::rename(&self.log_path, &prev_path)?;
+        self.log = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.log_path)?;
+        self.base_offset = self.split_offset;
+        self.split_offset = self.bytes;
+        self.segment_bytes = 0;
+        self.rotated = true;
+        if let Some(root) = self.log_path.parent() {
+            store::atomic_json(
+                &root.join("log_ring.json"),
+                &serde_json::json!({
+                    "base_offset": self.base_offset,
+                    "split_offset": self.split_offset,
+                }),
+            )?;
+        }
+        Ok(())
+    }
+
+    fn write_ring(&mut self, mut slice: &[u8]) -> io::Result<()> {
+        while !slice.is_empty() {
+            if self.segment_bytes >= LOG_SEGMENT_BYTES {
+                self.rotate_log()?;
+            }
+            let room = (LOG_SEGMENT_BYTES - self.segment_bytes) as usize;
+            let count = slice.len().min(room);
+            self.log.write_all(&slice[..count])?;
+            self.segment_bytes += count as u64;
+            self.bytes += count as u64;
+            slice = &slice[count..];
+        }
+        Ok(())
+    }
+
     fn consume(&mut self, output: Output) -> io::Result<()> {
         match output {
             Output::Data(stream, data) => {
-                let count = data.len().min((LOG_BYTES_MAX - self.bytes) as usize);
-                self.log.write_all(&data[..count])?;
-                self.bytes += count as u64;
-                if count < data.len() {
-                    self.stop = Some(Outcome::OutputLimit);
-                }
+                self.write_ring(&data)?;
                 if self.stop.is_none() {
-                    match self.engine.feed(stream, &data[..count], self.bytes) {
+                    match self.engine.feed(stream, &data, self.bytes) {
                         Ok(events) => self.events(events)?,
                         Err(_) => self.stop = Some(Outcome::ConditionInputLimit),
                     }
@@ -463,10 +504,15 @@ fn supervise_inner(request: Request, journal: &mut store::Journal) -> io::Result
     );
     let mut recorder = Recorder {
         log,
+        log_path: request.log_path.clone(),
         engine,
         journal,
         open_streams: 2,
         bytes: 0,
+        segment_bytes: 0,
+        base_offset: 0,
+        split_offset: 0,
+        rotated: false,
         stop: None,
     };
     let mut phase = Phase::Running;
@@ -528,7 +574,7 @@ fn supervise_inner(request: Request, journal: &mut store::Journal) -> io::Result
             Phase::Stopping { outcome, .. } => outcome,
         }
     };
-    let log_complete = recorder.open_streams == 0 && !matches!(outcome, Outcome::OutputLimit);
+    let log_complete = recorder.open_streams == 0 && !recorder.rotated;
     Ok(Completion {
         outcome,
         elapsed_ms: started.elapsed().as_millis() as u64,

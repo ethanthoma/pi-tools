@@ -109,6 +109,7 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 
 		const change = {
 			operation: "edit",
+			patch: " ",
 			path: "input.json",
 			revision: read.structuredContent.revision,
 			changes: [
@@ -404,6 +405,36 @@ await test("Pi loads overrides and codemode receives raw structured file data", 
 				`Should not block: ${allowed_command}`,
 			);
 		}
+		// Giant single-line file streams via byte_offset/next_byte_offset without line_too_large,
+		// and search returns a match-centered clipped snippet without result_too_large.
+		const transcript = `${"a".repeat(35000)}λNEEDLEλ${"b".repeat(35000)}`;
+		await writeFile(join(cwd, "single-line.txt"), transcript);
+		let assembled = "";
+		let next_byte_offset = 0;
+		for (let chunk = 0; chunk < 10; chunk++) {
+			const page = await call("read", {
+				path: "single-line.txt",
+				mode: "window",
+				offset: 1,
+				byte_offset: next_byte_offset,
+			});
+			assert.equal(page.isError, false, JSON.stringify(page));
+			assembled += page.structuredContent.content;
+			if (page.structuredContent.next_byte_offset === undefined) break;
+			assert.equal(page.structuredContent.line_truncated, true);
+			next_byte_offset = page.structuredContent.next_byte_offset;
+		}
+		assert.equal(assembled, transcript);
+		const clipped = await call("search", {
+			root: "single-line.txt",
+			query: "λNEEDLEλ",
+		});
+		assert.equal(clipped.isError, false, JSON.stringify(clipped));
+		assert.equal(clipped.structuredContent.matches.length, 1);
+		assert.ok(
+			clipped.structuredContent.matches[0].content.includes("λNEEDLEλ"),
+		);
+		assert.ok(clipped.structuredContent.matches[0].content.includes("…"));
 	} finally {
 		session?.dispose();
 		await rm(cwd, { recursive: true, force: true });
