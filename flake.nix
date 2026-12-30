@@ -52,7 +52,7 @@
               --moduleResolution bundler --types node \
               --typeRoots "$typecheck/node_modules/@types" "$typecheck/"*.js
             rm -r "$typecheck"
-            mdformat --check --wrap 80 README.md
+            mdformat --check --wrap 80 README.md agy-plugin/rules/AGENTS.md
             yamlfmt -lint sgconfig.yml rules rule-tests
             ast-grep scan --config sgconfig.yml
             ast-grep test --config sgconfig.yml --skip-snapshot-tests
@@ -66,6 +66,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./README.md
+                ./agy-plugin
                 ./src
                 ./index.js
                 ./monitor.js
@@ -91,6 +92,10 @@
               substituteInPlace "$out/share/pi-files/monitor.js" \
                 --replace-fail '@shell@' '${pkgs.runtimeShell}'
               substituteInPlace "$out/share/pi-files/browser.js" \
+                --replace-fail '@chromium@' '${pkgs.chromium}/bin/chromium'
+              cp -r agy-plugin "$out/share/agy-plugin"
+              substituteInPlace "$out/share/agy-plugin/mcp_config.json" \
+                --replace-fail '@piFiles@' "$out" \
                 --replace-fail '@chromium@' '${pkgs.chromium}/bin/chromium'
             '';
             doInstallCheck = true;

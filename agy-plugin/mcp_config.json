@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "pi-files": {
+      "command": "@piFiles@/bin/pi-files",
+      "args": ["--mcp"]
+    },
+    "pi-browser": {
+      "command": "@piFiles@/bin/pi-browser",
+      "args": ["--mcp"],
+      "env": {
+        "PI_BROWSER_CHROMIUM": "@chromium@"
+      }
+    }
+  }
+}

@@ -22,3 +22,5 @@
 !LICENSE-APACHE
 !.github/workflows/*.yml
 !package.json
+!agy-plugin/*.json
+!agy-plugin/rules/*.md

@@ -44,6 +44,14 @@ Add `github:ethanthoma/pi-tools` to your `flake.nix` and wire the extensions
 from `inputs.pi-tools.packages.${system}.default/share/pi-files/` (`index.js`,
 `monitor.js`, `browser.js`). Run `/reload` in existing Pi sessions.
 
+### Antigravity (`agy`) plugin
+
+`pi-files --mcp` (`search`, `find`, `apply_patch`) and `pi-browser --mcp`
+(`browser`) speak MCP stdio JSON-RPC 2.0 directly. The Nix package also emits a
+native `agy` plugin at `$out/share/agy-plugin/` (`plugin.json`,
+`mcp_config.json`, `rules/AGENTS.md`) that can be symlinked to
+`~/.gemini/config/plugins/pi-tools`.
+
 ## Usage
 
 ### Files & discovery

@@ -432,8 +432,16 @@ fn default_blank() -> String {
     "about:blank".to_owned()
 }
 
+#[path = "mcp_browser.rs"]
+mod mcp_browser;
+
 fn main() {
-    if let Err(error) = serve() {
+    let result = if std::env::args().any(|arg| arg == "--mcp") {
+        mcp_browser::serve_mcp()
+    } else {
+        serve()
+    };
+    if let Err(error) = result {
         eprintln!("pi-browser: {error}");
         std::process::exit(1);
     }
