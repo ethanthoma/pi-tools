@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const PROTOCOL_DEFAULT: &str = "2025-03-26";
 
@@ -21,8 +22,9 @@ struct RpcMessage {
 
 #[derive(Debug, Default, Deserialize)]
 struct SearchArgs {
+    #[serde(alias = "pattern")]
     query: String,
-    #[serde(default)]
+    #[serde(default, alias = "path")]
     root: Option<String>,
     #[serde(default)]
     include: Vec<String>,
@@ -44,8 +46,9 @@ struct SearchArgs {
 
 #[derive(Debug, Default, Deserialize)]
 struct FindArgs {
+    #[serde(default, alias = "pattern")]
     query: String,
-    #[serde(default)]
+    #[serde(default, alias = "path")]
     root: Option<String>,
     #[serde(default)]
     include: Vec<String>,
@@ -54,7 +57,7 @@ struct FindArgs {
     #[serde(default)]
     hidden: bool,
     #[serde(default)]
-    mode: FindMode,
+    mode: Option<FindMode>,
     #[serde(default = "default_limit")]
     limit: u32,
     #[serde(default)]
@@ -64,7 +67,7 @@ struct FindArgs {
 #[derive(Debug, Deserialize)]
 struct ApplyPatchArgs {
     patch: String,
-    #[serde(default)]
+    #[serde(default, alias = "path")]
     root: Option<String>,
 }
 
@@ -144,8 +147,8 @@ fn tool_definitions() -> Value {
                         "context": {
                             "type": "integer",
                             "minimum": 0,
-                            "maximum": 5,
-                            "description": "Context lines before and after each match (0..5)"
+                            "maximum": 20,
+                            "description": "Context lines before and after each match (0..20)"
                         },
                         "limit": {
                             "type": "integer",
@@ -163,13 +166,13 @@ fn tool_definitions() -> Value {
             },
             {
                 "name": "find",
-                "description": "Find regular workspace files using inotify-cached fuzzy filename matching (default) or explicit glob mode. Honors .gitignore and .ignore, excludes hidden files by default, and never follows symlinks or enters .git.",
+                "description": "Find regular workspace files using inotify-cached fuzzy filename matching (default) or glob mode (auto-selected when query has '*' or '?'). Omit query to list files under root. Honors .gitignore and .ignore, excludes hidden files by default, and never follows symlinks or enters .git.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "query": {
                             "type": "string",
-                            "description": "Fuzzy filename query (default) or glob pattern when mode='glob'"
+                            "description": "Fuzzy filename query, glob pattern (auto-detected on '*' or '?'), or omit to list files under root"
                         },
                         "root": {
                             "type": "string",
@@ -192,7 +195,7 @@ fn tool_definitions() -> Value {
                         "mode": {
                             "type": "string",
                             "enum": ["fuzzy", "glob"],
-                            "description": "Matching mode (default fuzzy)"
+                            "description": "Matching mode (default fuzzy, or glob when query contains '*'/'?')"
                         },
                         "limit": {
                             "type": "integer",
@@ -205,7 +208,7 @@ fn tool_definitions() -> Value {
                             "description": "Pagination cursor from previous next_cursor"
                         }
                     },
-                    "required": ["query"]
+                    "required": []
                 }
             },
             {
@@ -230,13 +233,27 @@ fn tool_definitions() -> Value {
     })
 }
 
+fn looks_like_regex(query: &str) -> bool {
+    query.contains('|')
+        || query.starts_with('^')
+        || query.ends_with('$')
+        || query.contains(".*")
+        || query.contains(".+")
+        || query.contains("\\w")
+        || query.contains("\\d")
+        || query.contains("\\s")
+}
+
 fn call_tool(name: &str, arguments: Value) -> Result<Value, (i32, String)> {
+    let started = Instant::now();
     match name {
         "search" => {
             let args: SearchArgs = match serde_json::from_value(arguments) {
                 Ok(parsed) => parsed,
                 Err(error) => return Ok(tool_error(&format!("invalid_request: {error}"))),
             };
+            let is_literal = matches!(args.mode, SearchMode::Literal);
+            let raw_query = args.query.clone();
             let request = SearchRequest {
                 scope: Scope {
                     root: resolve_root(args.root.as_deref()),
@@ -247,21 +264,25 @@ fn call_tool(name: &str, arguments: Value) -> Result<Value, (i32, String)> {
                 query: args.query,
                 mode: args.mode,
                 case_sensitive: args.case_sensitive,
-                context: args.context,
+                context: args.context.min(20),
                 limit: args.limit,
                 cursor: args.cursor,
             };
             match discovery::search(request) {
                 Ok(page) => {
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let mut out = format!(
-                        "{}\ncomplete: {}, next_cursor: {}\nskipped binary: {}, oversized: {}",
+                        "{}\ncomplete: {}, next_cursor: {}, elapsed_ms: {:.1}\nskipped binary: {}, oversized: {}",
                         page.root.display(),
                         page.complete,
                         page.next_cursor.as_deref().unwrap_or("null"),
+                        elapsed_ms,
                         page.skipped.binary,
                         page.skipped.oversized,
                     );
-                    if !page.matches.is_empty() {
+                    if page.matches.is_empty() && is_literal && looks_like_regex(&raw_query) {
+                        out.push_str("\nNote: mode is 'literal' by default. Retry with mode='regex' if you intended regex syntax.");
+                    } else if !page.matches.is_empty() {
                         out.push_str("\n\n");
                         for (index, item) in page.matches.iter().enumerate() {
                             if index > 0 {
@@ -287,6 +308,19 @@ fn call_tool(name: &str, arguments: Value) -> Result<Value, (i32, String)> {
                 Ok(parsed) => parsed,
                 Err(error) => return Ok(tool_error(&format!("invalid_request: {error}"))),
             };
+            let trimmed = args.query.trim();
+            let (query, mode) = if trimmed.is_empty() {
+                ("**/*".to_owned(), FindMode::Glob)
+            } else {
+                let mode = args.mode.unwrap_or_else(|| {
+                    if trimmed.contains(['*', '?', '[']) {
+                        FindMode::Glob
+                    } else {
+                        FindMode::Fuzzy
+                    }
+                });
+                (args.query, mode)
+            };
             let request = FindRequest {
                 scope: Scope {
                     root: resolve_root(args.root.as_deref()),
@@ -294,18 +328,20 @@ fn call_tool(name: &str, arguments: Value) -> Result<Value, (i32, String)> {
                     exclude: args.exclude,
                     hidden: args.hidden,
                 },
-                query: args.query,
-                mode: args.mode,
+                query,
+                mode,
                 limit: args.limit,
                 cursor: args.cursor,
             };
             match discovery::find(request) {
                 Ok(page) => {
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let mut out = format!(
-                        "{}\ncomplete: {}, next_cursor: {}",
+                        "{}\ncomplete: {}, next_cursor: {}, elapsed_ms: {:.1}",
                         page.root.display(),
                         page.complete,
                         page.next_cursor.as_deref().unwrap_or("null"),
+                        elapsed_ms,
                     );
                     for item in &page.matches {
                         out.push_str(&format!(
@@ -331,7 +367,8 @@ fn call_tool(name: &str, arguments: Value) -> Result<Value, (i32, String)> {
             };
             match patch::apply_patch(request) {
                 Ok(files) => {
-                    let lines: Vec<String> = files
+                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                    let mut lines: Vec<String> = files
                         .iter()
                         .map(|file| match &file.revision {
                             Some(rev) => {
@@ -340,6 +377,7 @@ fn call_tool(name: &str, arguments: Value) -> Result<Value, (i32, String)> {
                             None => format!("{}: {}", file.action, file.path.display()),
                         })
                         .collect();
+                    lines.push(format!("elapsed_ms: {elapsed_ms:.1}"));
                     Ok(tool_ok(lines.join("\n")))
                 }
                 Err(error) => Ok(tool_error(&error.to_string())),
@@ -568,6 +606,87 @@ mod tests {
         .ok_or("missing patch reply")?;
         assert_eq!(patched["result"]["isError"], false);
         assert!(fs::read_to_string(&file)?.contains("println!(\"new\")"));
+
+        let alias_search = handle_mcp_line(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "search",
+                    "arguments": { "pattern": "greet", "path": file, "context": 15 }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .ok_or("missing alias search reply")?;
+        assert_eq!(alias_search["result"]["isError"], false);
+        let alias_txt = alias_search["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("");
+        assert!(alias_txt.contains("fn greet()"));
+        assert!(alias_txt.contains("elapsed_ms:"));
+
+        let regex_hint = handle_mcp_line(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "search",
+                    "arguments": { "query": "greet|println", "root": file }
+                }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .ok_or("missing regex hint reply")?;
+        assert_eq!(regex_hint["result"]["isError"], false);
+        assert!(
+            regex_hint["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("mode='regex'")
+        );
+
+        let list_dir = handle_mcp_line(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "tools/call",
+                "params": { "name": "find", "arguments": { "root": dir.path() } }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .ok_or("missing list dir reply")?;
+        assert_eq!(list_dir["result"]["isError"], false);
+        assert!(
+            list_dir["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("hello.rs")
+        );
+
+        let glob_auto = handle_mcp_line(
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": { "name": "find", "arguments": { "pattern": "*hello*", "root": dir.path() } }
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .ok_or("missing glob auto reply")?;
+        assert_eq!(glob_auto["result"]["isError"], false);
+        assert!(
+            glob_auto["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("[glob,")
+        );
         Ok(())
     }
 }

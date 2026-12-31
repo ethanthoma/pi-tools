@@ -291,16 +291,21 @@ pub(crate) fn normalize_browser_args(raw: Value) -> Value {
     Value::Object(out)
 }
 
-fn format_mcp_browser_result(value: Value) -> Value {
-    let kind = value.get("kind").and_then(Value::as_str).unwrap_or("");
+fn format_mcp_browser_result(mut value: Value, elapsed_ms: f64) -> Value {
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_owned();
     if kind == "screenshot" {
         let mut content = Vec::new();
-        if let Some(annotated) = value.get("annotated").and_then(Value::as_u64) {
-            content.push(json!({
-                "type": "text",
-                "text": format!("Annotated {annotated} interactive refs on screenshot."),
-            }));
-        }
+        let summary = match value.get("annotated").and_then(Value::as_u64) {
+            Some(annotated) => {
+                format!("Annotated {annotated} interactive refs on screenshot ({elapsed_ms:.1}ms).")
+            }
+            None => format!("Captured screenshot ({elapsed_ms:.1}ms)."),
+        };
+        content.push(json!({ "type": "text", "text": summary }));
         content.push(json!({
             "type": "image",
             "data": value.get("data").and_then(Value::as_str).unwrap_or(""),
@@ -314,7 +319,7 @@ fn format_mcp_browser_result(value: Value) -> Value {
         let completed = value.get("completed").and_then(Value::as_u64).unwrap_or(0);
         return json!({
             "content": [
-                { "type": "text", "text": format!("Completed {completed} actions.") },
+                { "type": "text", "text": format!("Completed {completed} actions ({elapsed_ms:.1}ms).") },
                 {
                     "type": "image",
                     "data": value.pointer("/result/data").and_then(Value::as_str).unwrap_or(""),
@@ -331,7 +336,7 @@ fn format_mcp_browser_result(value: Value) -> Value {
         } else {
             ""
         };
-        format!("{body}{suffix}")
+        format!("[elapsed_ms: {elapsed_ms:.1}]\n{body}{suffix}")
     } else if kind == "navigated"
         && let Some(snap) = value.get("snapshot")
     {
@@ -341,7 +346,7 @@ fn format_mcp_browser_result(value: Value) -> Value {
         } else {
             ""
         };
-        format!("{body}{suffix}")
+        format!("[elapsed_ms: {elapsed_ms:.1}]\n{body}{suffix}")
     } else if kind == "actions"
         && value.pointer("/result/kind").and_then(Value::as_str) == Some("snapshot")
     {
@@ -355,8 +360,14 @@ fn format_mcp_browser_result(value: Value) -> Value {
         } else {
             ""
         };
-        format!("Completed {completed} actions.\n\n{body}{suffix}")
+        format!("Completed {completed} actions ({elapsed_ms:.1}ms).\n\n{body}{suffix}")
     } else {
+        if let Some(obj) = value.as_object_mut() {
+            obj.insert(
+                "elapsed_ms".to_owned(),
+                json!((elapsed_ms * 10.0).round() / 10.0),
+            );
+        }
         serde_json::to_string_pretty(&value).unwrap_or_else(|_| value.to_string())
     };
     json!({
@@ -536,10 +547,12 @@ pub(crate) fn handle_mcp_line(session: &mut Option<CdpSession>, line: &[u8]) -> 
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let started = Instant::now();
             let normalized = normalize_browser_args(raw_args);
             let result = serde_json::from_value::<Request>(normalized)
                 .map_err(io::Error::other)
                 .and_then(|request| dispatch(session, request, 0));
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             match result {
                 Ok(mut value) => {
                     if let Some(active) = session.as_ref() {
@@ -548,7 +561,7 @@ pub(crate) fn handle_mcp_line(session: &mut Option<CdpSession>, line: &[u8]) -> 
                     Some(json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": format_mcp_browser_result(value),
+                        "result": format_mcp_browser_result(value, elapsed_ms),
                     }))
                 }
                 Err(error) => {
@@ -713,12 +726,15 @@ mod tests {
                 .contains("unknown field `bogus_field`")
         );
 
-        let img = format_mcp_browser_result(json!({
-            "kind": "screenshot",
-            "mimeType": "image/png",
-            "data": "iVBORw0KGgo=",
-            "annotated": 5
-        }));
+        let img = format_mcp_browser_result(
+            json!({
+                "kind": "screenshot",
+                "mimeType": "image/png",
+                "data": "iVBORw0KGgo=",
+                "annotated": 5
+            }),
+            12.3,
+        );
         assert_eq!(img["isError"], false);
         assert_eq!(img["content"][0]["type"], "text");
         assert_eq!(img["content"][1]["type"], "image");

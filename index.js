@@ -827,7 +827,7 @@ export default function register(pi) {
 				Type.Union([Type.Literal("literal"), Type.Literal("regex")]),
 			),
 			case_sensitive: Type.Optional(Type.Boolean()),
-			context: Type.Optional(Type.Integer({ minimum: 0, maximum: 5 })),
+			context: Type.Optional(Type.Integer({ minimum: 0, maximum: 20 })),
 		}),
 		outputSchema: Type.Union([searched_schema, failure_schema]),
 		async execute(_id, params, signal, _on_update, context) {

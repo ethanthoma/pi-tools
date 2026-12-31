@@ -1072,8 +1072,8 @@ fn push_search_match(
 
 pub(crate) fn search(request: SearchRequest) -> Result<SearchPage> {
     validate(&request.query, request.limit)?;
-    if request.context > 5 {
-        return Err(Failure::new("invalid_context", "context must be 0..5"));
+    if request.context > 20 {
+        return Err(Failure::new("invalid_context", "context must be 0..20"));
     }
     let matcher = match request.mode {
         SearchMode::Literal if request.case_sensitive => {
