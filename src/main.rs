@@ -7,6 +7,7 @@ use std::time::Duration;
 use xattr::FileExt;
 
 mod discovery;
+mod hook;
 mod mcp_files;
 mod parallel_io;
 mod patch;
@@ -68,6 +69,10 @@ fn serve() {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--hook") {
+        hook::run_hook();
+        return;
+    }
     if std::env::args().any(|arg| arg == "--mcp") {
         mcp_files::serve_mcp();
         return;

@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 #[path = "monitor_conditions.rs"]
 mod conditions;
+#[path = "mcp_monitor.rs"]
+mod mcp_monitor;
 #[path = "monitor_store.rs"]
 mod store;
 #[path = "monitor_types.rs"]
@@ -94,6 +96,13 @@ fn serve() -> io::Result<()> {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--mcp") {
+        if let Err(error) = mcp_monitor::serve_mcp() {
+            eprintln!("Monitor: mcp failed: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if std::env::args().any(|arg| arg == "--serve") {
         if let Err(error) = serve() {
             eprintln!("Monitor: serve failed: {error}");

@@ -96,7 +96,10 @@
               cp -r agy-plugin "$out/share/agy-plugin"
               substituteInPlace "$out/share/agy-plugin/mcp_config.json" \
                 --replace-fail '@piFiles@' "$out" \
+                --replace-fail '@shell@' '${pkgs.runtimeShell}' \
                 --replace-fail '@chromium@' '${pkgs.chromium}/bin/chromium'
+              substituteInPlace "$out/share/agy-plugin/hooks.json" \
+                --replace-fail '@piFiles@' "$out"
             '';
             doInstallCheck = true;
             installCheckPhase = ''

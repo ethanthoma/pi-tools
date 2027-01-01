@@ -1,0 +1,16 @@
+{
+  "pi-files-search-guard": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "@piFiles@/bin/pi-files --hook",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

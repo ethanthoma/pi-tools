@@ -10,6 +10,17 @@
       "env": {
         "PI_BROWSER_CHROMIUM": "@chromium@"
       }
+    },
+    "pi-monitor": {
+      "command": "@piFiles@/bin/pi-monitor",
+      "args": ["--mcp"],
+      "env": {
+        "PI_MONITOR_SHELL": "@shell@"
+      }
+    },
+    "pi-image": {
+      "command": "@piFiles@/bin/pi-image",
+      "args": ["--mcp"]
     }
   }
 }
