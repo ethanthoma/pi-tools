@@ -59,7 +59,7 @@
           '';
           pi-tools = pkgs.rustPlatform.buildRustPackage {
             pname = "pi-tools";
-            version = "0.7.1";
+            version = "0.8.0";
             src = lib.fileset.toSource {
               root = ./.;
               fileset = lib.fileset.unions [
