@@ -282,7 +282,7 @@ fn supervisors_persist_conditions_and_stop_transition_floods() -> TestResult {
             ..
         }
     ));
-    let journal = store::Journal::open(directory.path())?;
+    let journal = open_journal_settled(directory.path())?;
     assert_eq!(
         journal
             .events
@@ -331,7 +331,7 @@ fn supervisors_persist_conditions_and_stop_transition_floods() -> TestResult {
         Some("GOOD"),
     )];
     assert!(matches!(supervise(flood)?.outcome, Outcome::EventLimit));
-    assert_eq!(store::Journal::open(directory.path())?.events.len(), 258);
+    assert_eq!(open_journal_settled(directory.path())?.events.len(), 258);
     let directory = tempfile::tempdir()?;
     let mut oversized = request(directory.path(), "printf '%65537s' x");
     let mut specification = condition("ready", types::ConditionKind::Ready, "^READY$", None);
@@ -342,6 +342,27 @@ fn supervisors_persist_conditions_and_stop_transition_floods() -> TestResult {
         Outcome::ConditionInputLimit
     ));
     Ok(())
+}
+
+fn open_journal_settled(path: &std::path::Path) -> io::Result<store::Journal> {
+    // Parallel tests can briefly inherit CLOEXEC descriptors between fork and exec.
+    for _ in 0..200 {
+        match store::Journal::open(path) {
+            Ok(journal) => return Ok(journal),
+            Err(error)
+                if matches!(
+                    error
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<std::fs::TryLockError>()),
+                    Some(std::fs::TryLockError::WouldBlock)
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    store::Journal::open(path)
 }
 
 #[test]
@@ -374,7 +395,7 @@ fn recovery_uses_locks_and_committed_events_instead_of_signalling_saved_pids() -
         inspect_recovered(directory.path())?["completion"]["state"],
         "interrupted"
     );
-    assert_eq!(store::Journal::open(directory.path())?.events.len(), 2);
+    assert_eq!(open_journal_settled(directory.path())?.events.len(), 2);
     Ok(())
 }
 
